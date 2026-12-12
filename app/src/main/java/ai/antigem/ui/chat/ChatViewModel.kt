@@ -1281,6 +1281,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val messages: StateFlow<List<ChatMessage>> =
         screenFeed.map { it.messages }.stateIn(viewModelScope, SharingStarted.Eagerly, screenFeed.value.messages)
 
+    /** Per-message branch switcher info for the open Antigravity chat (kept in ViewModel to avoid ChatScreen capture limits). */
+    val agyBranchSlotByMsgId: StateFlow<Map<String, ai.antigem.data.agent.agy.BranchSlotInfo>> =
+        combine(messages, agyBranchSlots, agyHiddenUserTurns, activeAgent) { msgs, slots, hiddenTurns, agent ->
+            if (agent != AgentKind.AGY || slots.isEmpty() || msgs.isEmpty()) emptyMap()
+            else {
+                val byTurn = slots.associateBy { it.turnIndex }
+                buildMap<String, ai.antigem.data.agent.agy.BranchSlotInfo> {
+                    var turnIdx = hiddenTurns
+                    for (m in msgs) {
+                        if (m.role == MessageRole.USER) {
+                            byTurn[turnIdx]?.let { put(m.id, it) }
+                            turnIdx++
+                        }
+                    }
+                }
+            }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
     /** The chat on screen is loading (see [screenFeed]). */
     val isLoadingConversation: StateFlow<Boolean> =
         screenFeed.map { it.loading }.stateIn(viewModelScope, SharingStarted.Eagerly, screenFeed.value.loading)

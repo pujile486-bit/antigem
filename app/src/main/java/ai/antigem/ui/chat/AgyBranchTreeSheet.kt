@@ -1,5 +1,6 @@
 package ai.antigem.ui.chat
 
+import ai.antigem.data.agent.agy.BranchSlotInfo
 import ai.antigem.data.agent.agy.BranchTreeOverview
 import ai.antigem.data.agent.agy.BranchTreeRow
 import ai.antigem.domain.model.AgentKind
@@ -10,6 +11,11 @@ import ai.antigem.ui.claude.ClaudePickerSheet
 import ai.antigem.ui.components.AgyAccent
 import ai.antigem.ui.components.LocalTalkBackOn
 import ai.antigem.ui.components.a11yMinTouchTarget
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,6 +23,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -27,6 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -36,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +62,110 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+
+/**
+ * Zero-capture helpers for ChatScreen (keeps ChatScreen's outer Compose lambdas under ART's 255-parameter verifier limit).
+ */
+@Composable
+fun agyBranchSlotForMessage(viewModel: ChatViewModel, messageId: String): BranchSlotInfo? {
+    val map by viewModel.agyBranchSlotByMsgId.collectAsState()
+    return map[messageId]
+}
+
+@Composable
+fun AgyPendingBranchEditBanner(
+    viewModel: ChatViewModel,
+    isAgyChat: Boolean,
+    inputExpanded: Boolean,
+    onCancelClearInput: () -> Unit
+) {
+    val pending by viewModel.pendingBranchEdit.collectAsState()
+    AnimatedVisibility(
+        visible = isAgyChat && pending != null && !inputExpanded,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically()
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 3.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+            border = BorderStroke(1.dp, ClaudeTerracotta.copy(alpha = 0.45f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.CallSplit,
+                        contentDescription = null,
+                        tint = ClaudeTerracotta,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = L.chat.screen.editingAsANewBranchOriginal,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        viewModel.cancelBranchEdit()
+                        onCancelClearInput()
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = L.common.cancel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = ClaudeTerracotta
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AgyBranchTreeSheetHost(
+    viewModel: ChatViewModel,
+    onClearEditInput: () -> Unit
+) {
+    val open by viewModel.branchTreeSheetOpen.collectAsState()
+    if (!open) return
+    val overview by viewModel.agyBranchTreeOverview.collectAsState()
+    val currentOverview = overview
+    if (currentOverview != null && currentOverview.rows.size > 1) {
+        AgyBranchTreeSheet(
+            overview = currentOverview,
+            onSelectBranch = { targetId ->
+                if (viewModel.pendingBranchEdit.value != null) {
+                    viewModel.cancelBranchEdit()
+                    onClearEditInput()
+                }
+                viewModel.switchAgyBranch(targetId)
+            },
+            onDeleteBranch = { targetId -> viewModel.deleteSingleAgyBranch(targetId) },
+            onDismiss = { viewModel.closeBranchTree() }
+        )
+    } else {
+        viewModel.closeBranchTree()
+    }
+}
 
 /**
  * Full visual branch tree bottom sheet for an Antigravity conversation: lists every branch in

@@ -52,7 +52,6 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -523,26 +522,6 @@ fun ChatScreen(
         .collectAsState(initial = feedSource.value)
     val messages by remember(screenFeedState) { derivedStateOf(referentialEqualityPolicy()) { screenFeedState.value.messages } }
     val artifacts by viewModel.artifacts.collectAsState()
-    val agyBranchSlots by viewModel.agyBranchSlots.collectAsState()
-    val agyBranchTreeOverview by viewModel.agyBranchTreeOverview.collectAsState()
-    val agyHiddenUserTurns by viewModel.agyHiddenUserTurns.collectAsState()
-    val pendingBranchEdit by viewModel.pendingBranchEdit.collectAsState()
-    val showBranchTreeSheet by viewModel.branchTreeSheetOpen.collectAsState()
-    val branchSlotByMsgId = remember(messages, agyBranchSlots, agyHiddenUserTurns, isAgyChat) {
-        if (!isAgyChat || agyBranchSlots.isEmpty() || messages.isEmpty()) emptyMap()
-        else {
-            val byTurn = agyBranchSlots.associateBy { it.turnIndex }
-            buildMap<String, ai.antigem.data.agent.agy.BranchSlotInfo> {
-                var turnIdx = agyHiddenUserTurns
-                for (m in messages) {
-                    if (m.role == MessageRole.USER) {
-                        byTurn[turnIdx]?.let { put(m.id, it) }
-                        turnIdx++
-                    }
-                }
-            }
-        }
-    }
     val selectedModelId by viewModel.selectedModelId.collectAsState()
     val availableModels by viewModel.availableModels.collectAsState()
     val enabledModels by viewModel.enabledModels.collectAsState()
@@ -3041,7 +3020,7 @@ fun ChatScreen(
                                                     // (dsh can't take a sent message back)
                                                     canEdit = !isReadOnlyChat && !ai.antigem.ui.dsh.dshChatOnScreenNow(),
                                                     editAsBranch = isAgyChat,
-                                                    branchSlot = branchSlotByMsgId[feedItem.message.id],
+                                                    branchSlot = agyBranchSlotForMessage(viewModel, feedItem.message.id),
                                                     onSwitchBranch = { targetId ->
                                                         if (viewModel.pendingBranchEdit.value != null) {
                                                             viewModel.cancelBranchEdit()
@@ -3437,66 +3416,16 @@ fun ChatScreen(
                 // Active Read Aloud Mini-Bar (Pause / Stop / Speed for both full replies and selected text)
                 ai.antigem.ui.components.ChatReadAloudBar(visible = !inputExpanded)
 
-                // Pending Branch Edit Banner: editing an older AGY message creates a new sibling branch on send
-                AnimatedVisibility(
-                    visible = isAgyChat && pendingBranchEdit != null && !inputExpanded,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 3.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
-                        border = BorderStroke(1.dp, ClaudeTerracotta.copy(alpha = 0.45f))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                                    contentDescription = null,
-                                    tint = ClaudeTerracotta,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = L.chat.screen.editingAsANewBranchOriginal,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            TextButton(
-                                onClick = {
-                                    viewModel.cancelBranchEdit()
-                                    viewModel.clearDraft(activeConversationKey)
-                                    inputState.clearText()
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = L.common.cancel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = ClaudeTerracotta
-                                )
-                            }
-                        }
+                // Pending Branch Edit Banner (standalone composable to avoid ChatScreen lambda capture limits)
+                AgyPendingBranchEditBanner(
+                    viewModel = viewModel,
+                    isAgyChat = isAgyChat,
+                    inputExpanded = inputExpanded,
+                    onCancelClearInput = {
+                        viewModel.clearDraft(activeConversationKey)
+                        inputState.clearText()
                     }
-                }
+                )
 
                 // Dynamic Bridge / Project / Model Initialization Banner
                 AnimatedVisibility(
@@ -4221,26 +4150,13 @@ fun ChatScreen(
     if (showAgyContext) {
         AgyContextDialog(agyContextUsage?.usage, currentModel.contextLimit, agyCompact) { showAgyContext = false }
     }
-    if (showBranchTreeSheet) {
-        val overview = agyBranchTreeOverview
-        if (overview != null && overview.rows.size > 1) {
-            AgyBranchTreeSheet(
-                overview = overview,
-                onSelectBranch = { targetId ->
-                    if (viewModel.pendingBranchEdit.value != null) {
-                        viewModel.cancelBranchEdit()
-                        viewModel.clearDraft(activeConversationKey)
-                        inputState.clearText()
-                    }
-                    viewModel.switchAgyBranch(targetId)
-                },
-                onDeleteBranch = { targetId -> viewModel.deleteSingleAgyBranch(targetId) },
-                onDismiss = { viewModel.closeBranchTree() }
-            )
-        } else {
-            viewModel.closeBranchTree()
+    AgyBranchTreeSheetHost(
+        viewModel = viewModel,
+        onClearEditInput = {
+            viewModel.clearDraft(activeConversationKey)
+            inputState.clearText()
         }
-    }
+    )
     if (showClaudeContext) {
         ai.antigem.ui.claude.ClaudeContextDialog(viewModel.claudeBackend) { showClaudeContext = false }
     }
