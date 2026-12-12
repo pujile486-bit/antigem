@@ -245,7 +245,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val isConversationsLoading = agyBackend.isConversationsLoading
     val artifacts = agyBackend.artifacts
     val agyBranchSlots = agyBackend.branchSlots
+    val agyBranchTreeOverview = agyBackend.branchTreeOverview
+    val agyHiddenUserTurns = agyBackend.hiddenUserTurns
     val pendingBranchEdit = agyBackend.pendingBranchEdit
+    val branchTreeSheetOpen = MutableStateFlow(false)
+    fun openBranchTree() { branchTreeSheetOpen.value = true }
+    fun closeBranchTree() { branchTreeSheetOpen.value = false }
     val pendingApprovals = agyBackend.pendingApprovals
     val isStreaming = byAgent(agyBackend.isStreaming, claudeBackend.isStreaming, openCodeBackend.isStreaming, codexBackend.isStreaming, localBackend.isStreaming, dshBackend.isStreaming)
     val availableModels = byAgent(agyBackend.availableModels, claudeBackend.availableModels, openCodeBackend.availableModels, codexBackend.availableModels, localBackend.availableModels, dshBackend.availableModels)
@@ -995,6 +1000,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         localBackend.detach()
         dshBackend.detach()
         agyBackend.switchBranch(targetCascadeId)
+    }
+
+    fun deleteSingleAgyBranch(targetCascadeId: String) {
+        agyBackend.deleteSingleBranch(targetCascadeId)
+        val copies = ai.antigem.data.files.AttachedFiles.takeCopiesOf(getApplication(), targetCascadeId)
+        if (copies.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) { ai.antigem.data.files.FileExplorerApi.delete(copies) }
+        ai.antigem.data.memory.MemorySync.onChatDeleted(targetCascadeId)
+        ChatTails.forget(targetCascadeId)
     }
 
     /** Claude: edit a sent prompt in a copy of the chat that ends before it; optionally restore the files changed since. */

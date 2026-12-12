@@ -524,32 +524,20 @@ fun ChatScreen(
     val messages by remember(screenFeedState) { derivedStateOf(referentialEqualityPolicy()) { screenFeedState.value.messages } }
     val artifacts by viewModel.artifacts.collectAsState()
     val agyBranchSlots by viewModel.agyBranchSlots.collectAsState()
+    val agyBranchTreeOverview by viewModel.agyBranchTreeOverview.collectAsState()
+    val agyHiddenUserTurns by viewModel.agyHiddenUserTurns.collectAsState()
     val pendingBranchEdit by viewModel.pendingBranchEdit.collectAsState()
-    val branchSlotByMsgId = remember(messages, agyBranchSlots, isAgyChat, currentConv?.id) {
+    val showBranchTreeSheet by viewModel.branchTreeSheetOpen.collectAsState()
+    val branchSlotByMsgId = remember(messages, agyBranchSlots, agyHiddenUserTurns, isAgyChat) {
         if (!isAgyChat || agyBranchSlots.isEmpty() || messages.isEmpty()) emptyMap()
         else {
-            val convId = currentConv?.id.orEmpty()
-            val hasOlder = convId.isNotBlank() && viewModel.hasOlderMessages(convId)
-            val firstUserMsgId = if (!hasOlder) messages.firstOrNull { it.role == MessageRole.USER }?.id else null
-            val firstTurnSlot = agyBranchSlots.firstOrNull { it.isFirstUserTurn }
-            val byStep = agyBranchSlots.filterNot { it.isFirstUserTurn }.associateBy { it.displayStepIndex }
+            val byTurn = agyBranchSlots.associateBy { it.turnIndex }
             buildMap<String, ai.antigem.data.agent.agy.BranchSlotInfo> {
-                var currentTurnSlot: ai.antigem.data.agent.agy.BranchSlotInfo? = null
+                var turnIdx = agyHiddenUserTurns
                 for (m in messages) {
-                    when (m.role) {
-                        MessageRole.USER -> {
-                            val matched = if (m.id == firstUserMsgId && firstTurnSlot != null) {
-                                firstTurnSlot
-                            } else {
-                                m.stepIndex?.let { byStep[it] }
-                            }
-                            currentTurnSlot = matched
-                            if (matched != null) put(m.id, matched)
-                        }
-                        MessageRole.ASSISTANT -> {
-                            currentTurnSlot?.let { put(m.id, it) }
-                        }
-                        else -> Unit
+                    if (m.role == MessageRole.USER) {
+                        byTurn[turnIdx]?.let { put(m.id, it) }
+                        turnIdx++
                     }
                 }
             }
@@ -3054,7 +3042,15 @@ fun ChatScreen(
                                                     canEdit = !isReadOnlyChat && !ai.antigem.ui.dsh.dshChatOnScreenNow(),
                                                     editAsBranch = isAgyChat,
                                                     branchSlot = branchSlotByMsgId[feedItem.message.id],
-                                                    onSwitchBranch = { targetId -> viewModel.switchAgyBranch(targetId) },
+                                                    onSwitchBranch = { targetId ->
+                                                        if (viewModel.pendingBranchEdit.value != null) {
+                                                            viewModel.cancelBranchEdit()
+                                                            viewModel.currentConversation.value?.id?.let { viewModel.clearDraft(it) }
+                                                            inputState.clearText()
+                                                        }
+                                                        viewModel.switchAgyBranch(targetId)
+                                                    },
+                                                    onOpenBranchTree = { viewModel.openBranchTree() },
                                                     onEdit = { targetMsg ->
                                                         if (isAgyChat) {
                                                             // Non-destructive in-conversation branch edit: restores prompt without deleting replies
@@ -3155,8 +3151,6 @@ fun ChatScreen(
                                                 },
                                                 onShowArtifacts = { showArtifactsDrawer = true },
                                                 artifactsCount = artifacts.size,
-                                                branchSlot = branchSlotByMsgId[feedItem.message.id],
-                                                onSwitchBranch = { targetId -> viewModel.switchAgyBranch(targetId) },
                                                 regenerateAsBranch = isAgyChat
                                             )
                                         }
@@ -4226,6 +4220,26 @@ fun ChatScreen(
     }
     if (showAgyContext) {
         AgyContextDialog(agyContextUsage?.usage, currentModel.contextLimit, agyCompact) { showAgyContext = false }
+    }
+    if (showBranchTreeSheet) {
+        val overview = agyBranchTreeOverview
+        if (overview != null && overview.rows.size > 1) {
+            AgyBranchTreeSheet(
+                overview = overview,
+                onSelectBranch = { targetId ->
+                    if (viewModel.pendingBranchEdit.value != null) {
+                        viewModel.cancelBranchEdit()
+                        viewModel.clearDraft(activeConversationKey)
+                        inputState.clearText()
+                    }
+                    viewModel.switchAgyBranch(targetId)
+                },
+                onDeleteBranch = { targetId -> viewModel.deleteSingleAgyBranch(targetId) },
+                onDismiss = { viewModel.closeBranchTree() }
+            )
+        } else {
+            viewModel.closeBranchTree()
+        }
     }
     if (showClaudeContext) {
         ai.antigem.ui.claude.ClaudeContextDialog(viewModel.claudeBackend) { showClaudeContext = false }

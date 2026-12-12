@@ -82,7 +82,7 @@ fun AgyCompactionCard(modifier: Modifier = Modifier) {
                     SettingsSection.AGY_CLI,
                     L.agents.agyCompactionCard.autoCompaction,
                     hint = L.agents.agyCompactionCard.controlsWhenAntigravityCompactsLongChats,
-                    keywords = "compact 512k 1m context window checkpoint manual"
+                    keywords = "compact 512k 1m context window checkpoint manual 自动压缩 压缩 上下文"
                 )
             ) {
                 Icon(Icons.Outlined.Compress, null, tint = GeminiBlue, modifier = Modifier.size(20.dp))

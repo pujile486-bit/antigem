@@ -11602,7 +11602,22 @@
     "agents.agyCompactionCard.n1mContext": "1M context",
     "agents.agyCompactionCard.requestAutoCompactionNear1000": "Request auto-compaction near 1,000,000 tokens",
     "agents.agyCompactionCard.manualOnlyCompact": "Manual only (/compact)",
-    "agents.agyCompactionCard.disableAutomaticCheckpointsUseCompact": "Disable automatic checkpoints; use /compact manually when needed"
+    "agents.agyCompactionCard.disableAutomaticCheckpointsUseCompact": "Disable automatic checkpoints; use /compact manually when needed",
+    "chat.agyBranchTree.branchTree": "Branch tree",
+    "chat.agyBranchTree.tapAnyBranchToJumpTo": "Tap any branch to jump to it directly.",
+    "chat.agyBranchTree.original": "Original",
+    "chat.agyBranchTree.turnTurn": "Turn {turn}",
+    "chat.agyBranchTree.current": "Current",
+    "chat.agyBranchTree.deleteThisBranch": "Delete this branch?",
+    "chat.agyBranchTree.onlyThisBranchWillBeDeleted": "Only this branch will be deleted. Other branches stay untouched.",
+    "chat.agyBranchTree.deleteBranch": "Delete branch",
+    "chat.agyBranchTree.noMessagePreview": "(No message preview)",
+    "chat.agyChatControls.countBranches": "{count} branches",
+    "chat.agyChatControls.compactionSettingModeDaemonLimitLimit": "Compaction setting: {mode} · Daemon limit: {limit}",
+    "chat.agyChatControls.serverDefault": "Server default",
+    "chat.agyChatControls.n1mContext": "1M context",
+    "chat.agyChatControls.manualOnly": "Manual only",
+    "components.messageBubble.openBranchTree": "Open branch tree"
   },
   "notes": {
     "settings.language.aiOff": "Segmented button: the agent picks its reply language",

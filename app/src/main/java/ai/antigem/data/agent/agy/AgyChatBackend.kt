@@ -89,6 +89,10 @@ class AgyChatBackend(
         val sourceConversation: Conversation,
         val targetMessage: ChatMessage,
         val targetStepIndex: Int,
+        /** 0-based user turn index among currently loaded messages. */
+        val visibleTurnIndex: Int,
+        /** First loaded step of [sourceConversation] when editing started (0 = full history loaded). */
+        val loadedFromStep: Int,
         val isFirstUserMsg: Boolean,
         val previewText: String
     )
@@ -99,6 +103,17 @@ class AgyChatBackend(
     val branchSlots: StateFlow<List<BranchSlotInfo>> = combine(branchSnapshot, _currentConversation) { snap, conv ->
         if (conv != null && conv.agent == AgentKind.AGY) snap.slotsForConversation(conv.id) else emptyList()
     }.stateIn(backendScope, SharingStarted.Eagerly, emptyList())
+
+    val branchTreeOverview: StateFlow<BranchTreeOverview?> = combine(branchSnapshot, _currentConversation) { snap, conv ->
+        if (conv != null && conv.agent == AgentKind.AGY) snap.treeOverviewFor(conv.id) else null
+    }.stateIn(backendScope, SharingStarted.Eagerly, null)
+
+    private val _hiddenUserTurns = MutableStateFlow(0)
+    /** Count of older USER turns hidden by pagination (`loadedFrom > 0`) for the open chat; 0 for normal chats. */
+    val hiddenUserTurns: StateFlow<Int> = _hiddenUserTurns.asStateFlow()
+
+    /** Guards against a freshly forked branch's pre-send prefix frame wiping out the optimistic new user turn. */
+    @Volatile private var pendingBranchSend: Pair<String, Int>? = null
 
     private val _pendingBranchEdit = MutableStateFlow<PendingBranchEdit?>(null)
     val pendingBranchEdit: StateFlow<PendingBranchEdit?> = _pendingBranchEdit.asStateFlow()
@@ -1347,6 +1362,8 @@ class AgyChatBackend(
     override fun startNewChat() {
         attachGen++
         _pendingBranchEdit.value = null
+        pendingBranchSend = null
+        _hiddenUserTurns.value = 0
         keptEditAttachments = null
         persistentStreamJob?.cancel()
         persistentStreamJob = null
@@ -1395,6 +1412,8 @@ class AgyChatBackend(
     override fun selectConversation(id: String) {
         attachGen++
         _pendingBranchEdit.value = null
+        pendingBranchSend = null
+        _hiddenUserTurns.value = 0
         keptEditAttachments = null
         branchStore.setActiveBranch(id)
         // opened again: its newest steps only, as on a first open (a chat already streaming keeps what it has)
@@ -1551,7 +1570,14 @@ class AgyChatBackend(
             var stepsPage = if (stepCount > tail + MIN_OLDER_STEPS) {
                 exa.language_server_pb.Slice(start_index = stepCount - tail, end_index_exclusive = stepCount + PAGE_END_SLACK)
             } else null
-            loadedFrom[conversationId] = stepsPage?.start_index ?: 0
+            val pageStart = stepsPage?.start_index ?: 0
+            loadedFrom[conversationId] = pageStart
+            if (pageStart == 0) {
+                _hiddenUserTurns.value = 0
+            } else if (branchStore.snapshot.value.treeOf(conversationId) != null) {
+                val hidden = agyHubClient.countUserTurnsBeforeStep(conversationId, pageStart, hubUrl)
+                if (activeStreamConversationId == conversationId) _hiddenUserTurns.value = hidden
+            }
             // debug probe P2 of docs/chat_fixes (off unless files/chat_perf_probe asks)
             val probeNoRehydrate = ai.antigem.ui.chat.ChatPerf.probe("agy_norehydrate") == "1"
             if (stepsPage != null || probeNoRehydrate) ai.antigem.ui.chat.ChatPerf.note("agy page $conversationId: stepCount=$stepCount page=${stepsPage?.start_index}..${stepsPage?.end_index_exclusive} disable_rehydration=$probeNoRehydrate")
@@ -1582,6 +1608,7 @@ class AgyChatBackend(
                                             Log.w("CHAT_OPEN_DEBUG", "agy page for $conversationId did not reach the last step (total=$total): loading all")
                                             stepsPage = null
                                             loadedFrom[conversationId] = 0
+                                            _hiddenUserTurns.value = 0
                                             rehydrateRequested = true
                                             throw kotlinx.coroutines.CancellationException("page fallback")
                                         }
@@ -1646,9 +1673,27 @@ class AgyChatBackend(
                                         }
                                         refreshQueuedMessages(conversationId)
 
-                                        showEngineMessages(msgs, msgsVersion)
-                                        if (msgs.isNotEmpty()) {
-                                            branchStore.syncObservedUserSteps(conversationId, msgs, hasOlderHistory(conversationId))
+                                        val pendingSend = pendingBranchSend
+                                        val skipStalePrefixFrame = pendingSend != null &&
+                                            pendingSend.first == conversationId &&
+                                            _optimisticSend.value?.conversationId == conversationId &&
+                                            msgs.count { it.role == MessageRole.USER } < pendingSend.second
+                                        if (!skipStalePrefixFrame) {
+                                            if (pendingSend?.first == conversationId) pendingBranchSend = null
+                                            showEngineMessages(msgs, msgsVersion)
+                                            if (msgs.isNotEmpty() && branchStore.snapshot.value.treeOf(conversationId) != null) {
+                                                val offset = if ((loadedFrom[conversationId] ?: 0) == 0) 0 else _hiddenUserTurns.value
+                                                val previews = buildMap<Int, String> {
+                                                    var t = offset
+                                                    for (m in msgs) {
+                                                        if (m.role == MessageRole.USER) {
+                                                            put(t, m.content)
+                                                            t++
+                                                        }
+                                                    }
+                                                }
+                                                branchStore.syncTurnPreviews(conversationId, previews)
+                                            }
                                         }
                                         if (historyChunk) adoptChatModelFromHistory(conversationId, msgs)
                                     }
@@ -1771,6 +1816,7 @@ class AgyChatBackend(
         optimisticTimeoutJob?.cancel()
         optimisticTimeoutJob = null
         _optimisticSend.value = null
+        pendingBranchSend = null
     }
 
     private fun startOptimisticSend(conversationId: String, tag: String) {
@@ -2222,9 +2268,34 @@ class AgyChatBackend(
         if (targetCascadeId.isBlank()) return
         if (_currentConversation.value?.id == targetCascadeId && _pendingBranchEdit.value == null) return
         _pendingBranchEdit.value = null
+        pendingBranchSend = null
         keptEditAttachments = null
         branchStore.setActiveBranch(targetCascadeId)
         selectConversation(targetCascadeId)
+    }
+
+    /**
+     * Deletes ONLY [targetCascadeId] from its branch tree and from the daemon, keeping all sibling
+     * and descendant branches intact. If [targetCascadeId] was open, switches to the surviving branch.
+     */
+    fun deleteSingleBranch(targetCascadeId: String) {
+        if (targetCascadeId.isBlank()) return
+        backendScope.launch {
+            val wasOpen = _currentConversation.value?.id == targetCascadeId
+            val nextActiveId = branchStore.removeSingleBranch(targetCascadeId)
+            _conversations.value = _conversations.value.filter { it.id != targetCascadeId }
+            knownDaemonCascadeIds.remove(targetCascadeId)
+            val hubUrl = AuthPreferences.currentHubUrl
+            agyHubClient.deleteCascadeTrajectory(targetCascadeId, hubUrl)
+            if (wasOpen) {
+                if (!nextActiveId.isNullOrBlank()) {
+                    selectConversation(nextActiveId)
+                } else {
+                    val remaining = _conversations.value
+                    if (remaining.isNotEmpty()) selectConversation(remaining.first().id) else startNewChat()
+                }
+            }
+        }
     }
 
     /**
@@ -2254,13 +2325,16 @@ class AgyChatBackend(
             else backendScope.async(Dispatchers.IO) { keepRestoredAttachments(targetMsg.attachments, hubUrlForCopies) }
         keptEditAttachments = keep
 
-        val isFirstUserMsg = !hasOlderHistory(conv.id) &&
-            current.take(index).none { it.role == MessageRole.USER }
+        val loadedStart = loadedFrom[conv.id] ?: 0
+        val visibleTurnIdx = current.take(index).count { it.role == MessageRole.USER }
+        val isFirstUserMsg = loadedStart == 0 && visibleTurnIdx == 0
 
         _pendingBranchEdit.value = PendingBranchEdit(
             sourceConversation = conv,
             targetMessage = targetMsg,
             targetStepIndex = targetMsg.stepIndex ?: 0,
+            visibleTurnIndex = visibleTurnIdx,
+            loadedFromStep = loadedStart,
             isFirstUserMsg = isFirstUserMsg,
             previewText = cleanText.lines().firstOrNull { it.isNotBlank() }?.take(60) ?: ""
         )
@@ -2276,9 +2350,9 @@ class AgyChatBackend(
     }
 
     /**
-     * Forks [pendingEdit.sourceConversation] right before [pendingEdit.targetStepIndex] (or starts a
-     * fresh sibling cascade for the first user turn), records the branch in [branchStore], switches
-     * the UI to the new branch, and sends [finalPrompt] — never mutating the original branch.
+     * Forks [pendingEdit.sourceConversation] right before [pendingEdit.visibleTurnIndex] (or starts a
+     * fresh sibling cascade for turn 0), records the branch in [branchStore] using exact 0-based user
+     * turn index, switches the UI to the new branch, and sends [finalPrompt] — never mutating the original branch.
      */
     private fun sendAsNewBranch(
         pendingEdit: PendingBranchEdit,
@@ -2289,11 +2363,13 @@ class AgyChatBackend(
         val sourceConv = pendingEdit.sourceConversation
         val sourceId = sourceConv.id
         val targetStep = pendingEdit.targetStepIndex
-        val isFirst = pendingEdit.isFirstUserMsg
+        val visibleTurnIdx = pendingEdit.visibleTurnIndex
+        val loadedStart = pendingEdit.loadedFromStep
 
         val currentMsgs = _messages.value
         val targetMsgIdx = currentMsgs.indexOfFirst { it.id == pendingEdit.targetMessage.id }
-        val prefixMsgs = if (isFirst || targetMsgIdx <= 0) emptyList() else currentMsgs.take(targetMsgIdx)
+        val prefixMsgs = if (pendingEdit.isFirstUserMsg || targetMsgIdx <= 0) emptyList() else currentMsgs.take(targetMsgIdx)
+        val visibleUserContents = currentMsgs.filter { it.role == MessageRole.USER }.map { it.content }
 
         persistentStreamJob?.cancel()
         persistentStreamJob = null
@@ -2313,12 +2389,25 @@ class AgyChatBackend(
                 (_enabledModels.value.firstOrNull()?.id ?: sourceConv.modelId)
             }
 
+            // Compute exact 0-based user turn index even for paginated long chats.
+            val hiddenBefore = if (loadedStart > 0) {
+                agyHubClient.countUserTurnsBeforeStep(sourceId, loadedStart, hubUrl)
+            } else 0
+            val exactTurnIndex = hiddenBefore + visibleTurnIdx
+            val isFirst = exactTurnIndex == 0
+
+            val sourceTurnPreviews = buildMap<Int, String> {
+                visibleUserContents.forEachIndexed { idx, txt ->
+                    put(hiddenBefore + idx, txt)
+                }
+            }
+            val collapsedPrompt = ai.antigem.data.remote.PromptExpansion.collapse(finalPrompt).trim()
+
             val newConv: Conversation
             val newOwnStep: Int
             if (isFirst) {
                 val newId = UUID.randomUUID().toString()
-                val firstLine = ai.antigem.data.remote.PromptExpansion.collapse(finalPrompt).trim()
-                    .lines().firstOrNull { it.isNotBlank() } ?: L.agent.agyChatBackend.chat
+                val firstLine = collapsedPrompt.lines().firstOrNull { it.isNotBlank() } ?: L.agent.agyChatBackend.chat
                 val cleanTitle = firstLine.take(40) + if (firstLine.length > 40) "..." else ""
                 newConv = Conversation(
                     id = newId,
@@ -2333,20 +2422,21 @@ class AgyChatBackend(
                 branchStore.recordBranch(
                     sourceCascadeId = sourceId,
                     newCascadeId = newId,
-                    sourceTargetStepIndex = targetStep,
-                    newOwnStartStepIndex = newOwnStep,
-                    isFirstUserTurn = true
+                    forkTurnIndex = 0,
+                    newPromptPreview = collapsedPrompt,
+                    sourceTurnPreviews = sourceTurnPreviews
                 )
             } else {
                 val forkRes = agyHubClient.forkConversationBeforeStep(
                     sourceCascadeId = sourceId,
                     targetUserStepIndex = targetStep,
+                    targetTurnIndex = exactTurnIndex,
                     modelEnum = modelToUse,
                     hubUrl = hubUrl
                 )
                 if (forkRes.isFailure) {
                     val err = forkRes.exceptionOrNull()?.message ?: L.agent.agyChatBackend.unknownError
-                    Log.w("AgyChatBackend", "Branch fork failed for $sourceId@$targetStep: $err")
+                    Log.w("AgyChatBackend", "Branch fork failed for $sourceId@turn=$exactTurnIndex: $err")
                     withContext(Dispatchers.Main) {
                         _isLoadingConversation.value = false
                         ai.antigem.ui.components.AppToastHelper.showToast(
@@ -2366,9 +2456,9 @@ class AgyChatBackend(
                 branchStore.recordBranch(
                     sourceCascadeId = sourceId,
                     newCascadeId = newId,
-                    sourceTargetStepIndex = targetStep,
-                    newOwnStartStepIndex = newOwnStep,
-                    isFirstUserTurn = false
+                    forkTurnIndex = exactTurnIndex,
+                    newPromptPreview = collapsedPrompt,
+                    sourceTurnPreviews = sourceTurnPreviews
                 )
                 newConv = sourceConv.copy(
                     id = newId,
@@ -2383,9 +2473,12 @@ class AgyChatBackend(
             }
 
             val (mediaList, cloudFailed) = prepareMediaPayload(newConv, currentAtts, keptEdit, hubUrl)
+            val expectedVisibleUsers = (if (isFirst) 0 else prefixMsgs.count { it.role == MessageRole.USER }) + 1
 
             val optimisticMsgs: List<ChatMessage> = withContext(Dispatchers.Main) {
                 attachGen++
+                loadedFrom.remove(newConv.id)
+                stepsWanted.remove(newConv.id)
                 activeStreamConversationId = newConv.id
                 currentAssistantMsgId = null
                 currentTurnStartStep = newOwnStep
@@ -2395,20 +2488,22 @@ class AgyChatBackend(
                 currentTrajectoryId = ""
                 _streamRun.value = null
                 _queuedMessages.value = emptyList()
+                _hiddenUserTurns.value = if (isFirst) 0 else hiddenBefore
                 _currentConversation.value = newConv
                 rememberChatModel(newConv.id, modelToUse)
                 resetEngineNow(newConv.id)
                 ai.antigem.ui.components.ToolCallExpansionCache.setChat(newConv.id)
                 ai.antigem.ui.components.CodeBlockExpansionCache.setChat(newConv.id)
+                pendingBranchSend = newConv.id to expectedVisibleUsers
                 startOptimisticSend(newConv.id, clientTag)
                 _isLoadingConversation.value = false
 
-                val copiedPrefix = prefixMsgs.map { it.copy(conversationId = newConv.id) }
+                val copiedPrefix = if (isFirst) emptyList() else prefixMsgs.map { it.copy(conversationId = newConv.id) }
                 val newUserMsg = ChatMessage(
                     id = "user_${newConv.id}_$newOwnStep",
                     conversationId = newConv.id,
                     role = MessageRole.USER,
-                    content = ai.antigem.data.remote.PromptExpansion.collapse(finalPrompt),
+                    content = collapsedPrompt,
                     sentContent = finalPrompt,
                     attachments = currentAtts,
                     stepIndex = newOwnStep
@@ -2572,8 +2667,9 @@ class AgyChatBackend(
         if (promptToResend.isBlank() && targetUserMsg.attachments.isEmpty()) return
 
         _pendingBranchEdit.value = null
-        val isFirstUserMsg = !hasOlderHistory(conv.id) &&
-            current.take(targetUserIdx).none { it.role == MessageRole.USER }
+        val loadedStart = loadedFrom[conv.id] ?: 0
+        val visibleTurnIdx = current.take(targetUserIdx).count { it.role == MessageRole.USER }
+        val isFirstUserMsg = loadedStart == 0 && visibleTurnIdx == 0
 
         val hubUrlForCopies = AuthPreferences.currentHubUrl
         val keep = if (targetUserMsg.attachments.isEmpty()) null
@@ -2583,6 +2679,8 @@ class AgyChatBackend(
             sourceConversation = conv,
             targetMessage = targetUserMsg,
             targetStepIndex = targetUserMsg.stepIndex ?: 0,
+            visibleTurnIndex = visibleTurnIdx,
+            loadedFromStep = loadedStart,
             isFirstUserMsg = isFirstUserMsg,
             previewText = targetUserMsg.content.lines().firstOrNull { it.isNotBlank() }?.take(60) ?: ""
         )
@@ -3592,6 +3690,8 @@ class AgyChatBackend(
     /** Stops streaming the current AGY chat because another agent's chat is being opened. */
     fun detach() {
         _pendingBranchEdit.value = null
+        pendingBranchSend = null
+        _hiddenUserTurns.value = 0
         keptEditAttachments = null
         persistentStreamJob?.cancel()
         persistentStreamJob = null

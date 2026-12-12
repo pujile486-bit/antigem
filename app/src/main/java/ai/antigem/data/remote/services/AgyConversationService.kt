@@ -190,17 +190,50 @@ class AgyConversationService {
         val stepCountAfterFork: Int
     )
 
+    private fun isUserInputStep(step: Step): Boolean =
+        step.type == CortexStepType.CORTEX_STEP_TYPE_USER_INPUT || step.user_input != null
+
+    private suspend fun fetchStepsWithRetry(cascadeId: String, hubUrl: String): List<Step> {
+        for (attempt in 0 until 3) {
+            val steps = getCascadeTrajectorySteps(cascadeId, hubUrl).getOrNull()
+            if (!steps.isNullOrEmpty()) return steps
+            if (attempt < 2) kotlinx.coroutines.delay(120L)
+        }
+        return emptyList()
+    }
+
     /**
-     * Forks [sourceCascadeId] into a brand-new cascade truncated right BEFORE [targetUserStepIndex],
-     * leaving [sourceCascadeId] completely untouched.
+     * Counts how many USER_INPUT steps appear strictly before [beforeStepIndex] in [cascadeId].
+     * Used for paginated long chats (`loadedFrom > 0`) to compute exact 0-based user turn indices.
+     */
+    suspend fun countUserTurnsBeforeStep(
+        cascadeId: String,
+        beforeStepIndex: Int,
+        hubUrl: String = AuthPreferences.currentHubUrl
+    ): Int = withContext(Dispatchers.IO) {
+        if (beforeStepIndex <= 0) return@withContext 0
+        val steps = getCascadeTrajectorySteps(cascadeId, hubUrl).getOrNull() ?: return@withContext 0
+        val limit = beforeStepIndex.coerceAtMost(steps.size)
+        var count = 0
+        for (i in 0 until limit) {
+            if (isUserInputStep(steps[i])) count++
+        }
+        count
+    }
+
+    /**
+     * Forks [sourceCascadeId] into a brand-new cascade containing EXACTLY [targetTurnIndex] user turns
+     * (turns `0 until targetTurnIndex`), leaving [sourceCascadeId] completely untouched.
      *
-     * Passes [targetUserStepIndex] to ForkConversation so both exclusive (`[0, idx)`) and inclusive
-     * (`[0, idx]`) daemon implementations keep the full prefix `0 until targetUserStepIndex`; if the
-     * daemon also kept [targetUserStepIndex] or later steps, only the NEW cascade is reverted.
+     * Verifies the actual USER_INPUT steps in the newly forked cascade rather than trusting step counts:
+     * - If the daemon kept too few user turns, falls back to a full fork and trims the copy.
+     * - If the daemon kept extra turns (e.g. inclusive fork_at_step_index), reverts ONLY the new cascade
+     *   right before the exact step of turn [targetTurnIndex].
      */
     suspend fun forkConversationBeforeStep(
         sourceCascadeId: String,
         targetUserStepIndex: Int,
+        targetTurnIndex: Int,
         modelEnum: String = "",
         hubUrl: String = AuthPreferences.currentHubUrl
     ): Result<ForkBeforeStepResult> = withContext(Dispatchers.IO) {
@@ -212,24 +245,45 @@ class AgyConversationService {
         if (forkRes.isFailure) {
             return@withContext Result.failure(forkRes.exceptionOrNull() ?: Exception("Fork failed"))
         }
-        val newId = forkRes.getOrThrow()
+        var newId = forkRes.getOrThrow()
         if (newId.isBlank()) {
             return@withContext Result.failure(Exception("Fork returned empty conversation ID"))
         }
-        var stepsAfter = getRawStepCount(newId, hubUrl)
-        if (stepsAfter == 0) {
-            kotlinx.coroutines.delay(100L)
-            stepsAfter = getRawStepCount(newId, hubUrl)
+
+        var steps = fetchStepsWithRetry(newId, hubUrl)
+        var userIndices = steps.indices.filter { isUserInputStep(steps[it]) }
+
+        // If fork_at_step_index cut too early and dropped an earlier turn, fall back to a full fork and trim.
+        if (userIndices.size < targetTurnIndex) {
+            deleteCascadeTrajectory(newId, hubUrl)
+            val fullRes = forkConversation(
+                sourceCascadeId = sourceCascadeId,
+                forkAtStepIndex = null,
+                hubUrl = hubUrl
+            )
+            if (fullRes.isFailure) {
+                return@withContext Result.failure(fullRes.exceptionOrNull() ?: Exception("Fork failed"))
+            }
+            newId = fullRes.getOrThrow()
+            if (newId.isBlank()) {
+                return@withContext Result.failure(Exception("Fork returned empty conversation ID"))
+            }
+            steps = fetchStepsWithRetry(newId, hubUrl)
+            userIndices = steps.indices.filter { isUserInputStep(steps[it]) }
         }
-        if (stepsAfter > targetUserStepIndex) {
-            val revRes = revertUserMessage(newId, modelEnum, targetUserStepIndex, hubUrl)
+
+        // Trim any extra turns starting at targetTurnIndex on the NEW cascade ONLY.
+        if (userIndices.size > targetTurnIndex) {
+            val cutStep = userIndices[targetTurnIndex]
+            val revRes = revertUserMessage(newId, modelEnum, cutStep, hubUrl)
             if (revRes.isFailure) {
                 deleteCascadeTrajectory(newId, hubUrl)
                 return@withContext Result.failure(revRes.exceptionOrNull() ?: Exception("Could not trim forked branch"))
             }
-            stepsAfter = getRawStepCount(newId, hubUrl)
+            steps = fetchStepsWithRetry(newId, hubUrl)
         }
-        Result.success(ForkBeforeStepResult(newCascadeId = newId, stepCountAfterFork = stepsAfter))
+
+        Result.success(ForkBeforeStepResult(newCascadeId = newId, stepCountAfterFork = steps.size))
     }
 
     /**

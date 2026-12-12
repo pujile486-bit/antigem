@@ -141,13 +141,21 @@ class AgyHubClient {
     ): Result<String> =
         conversationService.forkConversation(sourceCascadeId, forkAtStepIndex, hubUrl)
 
+    suspend fun countUserTurnsBeforeStep(
+        cascadeId: String,
+        beforeStepIndex: Int,
+        hubUrl: String = AuthPreferences.currentHubUrl
+    ): Int =
+        conversationService.countUserTurnsBeforeStep(cascadeId, beforeStepIndex, hubUrl)
+
     suspend fun forkConversationBeforeStep(
         sourceCascadeId: String,
         targetUserStepIndex: Int,
+        targetTurnIndex: Int,
         modelEnum: String = "",
         hubUrl: String = AuthPreferences.currentHubUrl
     ): Result<ai.antigem.data.remote.services.AgyConversationService.ForkBeforeStepResult> =
-        conversationService.forkConversationBeforeStep(sourceCascadeId, targetUserStepIndex, modelEnum, hubUrl)
+        conversationService.forkConversationBeforeStep(sourceCascadeId, targetUserStepIndex, targetTurnIndex, modelEnum, hubUrl)
 
     suspend fun deleteCascadeTrajectory(
         cascadeId: String,

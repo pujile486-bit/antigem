@@ -409,6 +409,7 @@ fun UserMessageBubble(
     /** In-conversation branch switcher info when this user turn has sibling branches. */
     branchSlot: ai.antigem.data.agent.agy.BranchSlotInfo? = null,
     onSwitchBranch: ((String) -> Unit)? = null,
+    onOpenBranchTree: (() -> Unit)? = null,
     /** True when editing creates a non-destructive sibling branch instead of deleting following turns. */
     editAsBranch: Boolean = false,
     modifier: Modifier = Modifier
@@ -642,7 +643,8 @@ fun UserMessageBubble(
                 if (branchSlot != null && branchSlot.totalCount > 1 && onSwitchBranch != null) {
                     BranchSwitcherRow(
                         branchSlot = branchSlot,
-                        onSwitchBranch = onSwitchBranch
+                        onSwitchBranch = onSwitchBranch,
+                        onOpenBranchTree = onOpenBranchTree
                     )
                 }
                 if (checkpoint != null && onRestoreCheckpoint != null) {
@@ -793,6 +795,7 @@ fun UserMessageBubble(
 fun BranchSwitcherRow(
     branchSlot: ai.antigem.data.agent.agy.BranchSlotInfo,
     onSwitchBranch: (String) -> Unit,
+    onOpenBranchTree: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -815,17 +818,27 @@ fun BranchSwitcherRow(
             Icon(
                 imageVector = Icons.Rounded.ChevronLeft,
                 contentDescription = L.components.messageBubble.previousBranch,
-                tint = onSurface.copy(alpha = if (prevId != null) 0.7f else 0.22f),
+                tint = onSurface.copy(alpha = if (prevId != null) 0.75f else 0.22f),
                 modifier = Modifier.size(16.dp)
             )
         }
         Text(
             text = "$currentLabel / $totalLabel",
             fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            color = onSurface.copy(alpha = 0.65f),
+            fontWeight = FontWeight.SemiBold,
+            color = if (onOpenBranchTree != null) ClaudeTerracotta else onSurface.copy(alpha = 0.7f),
             modifier = Modifier
-                .padding(horizontal = 3.dp)
+                .clip(RoundedCornerShape(50))
+                .then(
+                    if (onOpenBranchTree != null) {
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = L.components.messageBubble.openBranchTree,
+                            onClick = onOpenBranchTree
+                        )
+                    } else Modifier
+                )
+                .padding(horizontal = 5.dp, vertical = 2.dp)
                 .semantics {
                     contentDescription = L.components.messageBubble.branchCurrentOfTotal(currentLabel, totalLabel)
                 }
@@ -838,7 +851,7 @@ fun BranchSwitcherRow(
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = L.components.messageBubble.nextBranch,
-                tint = onSurface.copy(alpha = if (nextId != null) 0.7f else 0.22f),
+                tint = onSurface.copy(alpha = if (nextId != null) 0.75f else 0.22f),
                 modifier = Modifier.size(16.dp)
             )
         }
@@ -857,9 +870,6 @@ fun AssistantMessageFooter(
     canRetry: Boolean = true,
     /** The token, cache and time stats above the actions (Settings → Appearance). */
     showStats: Boolean = true,
-    /** In-conversation branch switcher info for this reply's turn. */
-    branchSlot: ai.antigem.data.agent.agy.BranchSlotInfo? = null,
-    onSwitchBranch: ((String) -> Unit)? = null,
     /** True when regenerating creates a non-destructive sibling branch. */
     regenerateAsBranch: Boolean = false,
     modifier: Modifier = Modifier
@@ -973,14 +983,6 @@ fun AssistantMessageFooter(
                         modifier = Modifier.size(16.dp)
                     )
                 }
-            }
-
-            if (branchSlot != null && branchSlot.totalCount > 1 && onSwitchBranch != null) {
-                Spacer(modifier = Modifier.width(6.dp))
-                BranchSwitcherRow(
-                    branchSlot = branchSlot,
-                    onSwitchBranch = onSwitchBranch
-                )
             }
         }
     }

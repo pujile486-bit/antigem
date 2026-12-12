@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.FolderOpen
@@ -46,12 +47,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ai.antigem.data.preferences.AuthPreferences
 import ai.antigem.data.remote.AgyHubClient
 import ai.antigem.domain.model.AgentKind
 import ai.antigem.domain.model.AiModel
 import ai.antigem.i18n.L
 import ai.antigem.theme.AppColors
+import ai.antigem.theme.ClaudeTerracotta
 import ai.antigem.theme.QuotaGreen
+import androidx.compose.ui.platform.LocalContext
 import ai.antigem.ui.claude.ClaudePickerSheet
 import ai.antigem.ui.claude.ControlChip
 import ai.antigem.ui.claude.PickerOption
@@ -145,8 +149,13 @@ fun AgyControlsStrip(
     hubOnline: Boolean,
     onOpenPermissionSettings: () -> Unit,
     onCompact: (() -> Unit)?,
+    onOpenBranchTree: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val appContext = LocalContext.current.applicationContext
+    val authPrefs = remember(appContext) { AuthPreferences(appContext) }
+    val compactionMode by authPrefs.agyCompactionMode.collectAsState(initial = AuthPreferences.COMPACTION_DEFAULT)
+    val branchOverview by viewModel.agyBranchTreeOverview.collectAsState()
     val security by viewModel.globalSecuritySettings.collectAsState()
     val projects by viewModel.projectsList.collectAsState()
     val models by viewModel.enabledModels.collectAsState()
@@ -173,13 +182,21 @@ fun AgyControlsStrip(
     }
     val preset = if (isCloud) null else security?.let(::presetOf)
     val usage = context?.usage?.takeIf { it.max_context_tokens > 0 }
-    // the chosen model's own limit: switching models changes it at once (the hub's reading follows with the next reply)
-    val maxTokens = model?.contextLimit?.takeIf { it > 0 } ?: usage?.max_context_tokens ?: 0
+    // When a custom compaction mode is active, prefer what the hub itself actually reports so we don't hide
+    // whether the daemon accepted or ignored the override behind the static model metadata limit.
+    val modelLimit = model?.contextLimit ?: 0
+    val hubLimit = usage?.max_context_tokens ?: 0
+    val maxTokens = if (compactionMode != AuthPreferences.COMPACTION_DEFAULT && hubLimit > 0) {
+        hubLimit
+    } else {
+        modelLimit.takeIf { it > 0 } ?: hubLimit
+    }
     // an agy older than AntiGem needs: asks to update it (Settings → Account & CLI), before the strip may leave early
     ai.antigem.ui.agents.AgyUpdateDialog(hubOnline) { viewModel.requestSettingsSection("AGY_CLI") }
     // Browser chip: agy's own web page for local chats (a cloud chat runs in Google's cloud)
     val browserChip = !isCloud
-    if (preset == null && (model == null || levels.size < 2) && usage == null && !browserChip && !PromptNav.available) return
+    val hasBranches = (branchOverview?.rows?.size ?: 0) > 1
+    if (preset == null && (model == null || levels.size < 2) && usage == null && !browserChip && !hasBranches && !PromptNav.available) return
 
     Row(
         modifier = modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp),
@@ -211,6 +228,15 @@ fun AgyControlsStrip(
                 icon = Icons.Outlined.DataUsage,
                 color = usageColor(fraction),
                 onClick = { contextDialog = true }
+            )
+        }
+        if (hasBranches) {
+            ControlChip(
+                text = L.chat.agyChatControls.countBranches(branchOverview?.rows?.size ?: 0),
+                icon = Icons.AutoMirrored.Filled.CallSplit,
+                color = ClaudeTerracotta,
+                highlighted = true,
+                onClick = { onOpenBranchTree?.invoke() ?: viewModel.openBranchTree() }
             )
         }
         if (browserChip) {
@@ -299,6 +325,9 @@ private fun LevelBars(filled: Int, total: Int, color: Color) {
  */
 @Composable
 fun AgyContextDialog(usage: ContextWindowUsage?, modelLimit: Int, onCompact: (() -> Unit)?, onDismiss: () -> Unit) {
+    val appContext = LocalContext.current.applicationContext
+    val authPrefs = remember(appContext) { AuthPreferences(appContext) }
+    val compactionMode by authPrefs.agyCompactionMode.collectAsState(initial = AuthPreferences.COMPACTION_DEFAULT)
     var confirmCompact by remember { mutableStateOf(false) }
     if (confirmCompact && onCompact != null) {
         AlertDialog(
@@ -318,13 +347,30 @@ fun AgyContextDialog(usage: ContextWindowUsage?, modelLimit: Int, onCompact: (()
                 if (usage == null || usage.max_context_tokens <= 0) {
                     Text(L.claude.chatControls.contextUsageShowsOnceThisChat, fontSize = 13.sp)
                 } else {
-                    val max = modelLimit.takeIf { it > 0 } ?: usage.max_context_tokens
+                    val hubLimit = usage.max_context_tokens
+                    val max = if (compactionMode != AuthPreferences.COMPACTION_DEFAULT && hubLimit > 0) {
+                        hubLimit
+                    } else {
+                        modelLimit.takeIf { it > 0 } ?: hubLimit
+                    }
                     val fraction = usage.estimated_tokens_used.toDouble() / max
                     Text(
                         L.claude.chatControls.compacttokensOfCompacttokens2TokensUsed(tokens(usage.estimated_tokens_used), tokens(max), (fraction * 100).toInt()),
                         fontSize = 13.sp
                     )
                     UsageBar(L.claude.chatControls.used, fraction, null)
+                    if (compactionMode != AuthPreferences.COMPACTION_DEFAULT) {
+                        val modeLabel = when (compactionMode) {
+                            AuthPreferences.COMPACTION_1M -> L.chat.agyChatControls.n1mContext
+                            AuthPreferences.COMPACTION_MANUAL -> L.chat.agyChatControls.manualOnly
+                            else -> L.chat.agyChatControls.serverDefault
+                        }
+                        Text(
+                            L.chat.agyChatControls.compactionSettingModeDaemonLimitLimit(modeLabel, tokens(hubLimit)),
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                        )
+                    }
                     if (usage.estimated_after_compaction) {
                         Text(
                             L.chat.agyChatControls.estimatedAfterTheLastCompactionExact,
