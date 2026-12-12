@@ -1050,6 +1050,7 @@ fun SettingsDialog(
                         ai.antigem.ui.agents.AgyAccountsCard(agyStatus, agyAuth)
                         ai.antigem.ui.agents.AgyHubConnectionCard()
                         ai.antigem.ui.agents.AgyBrowserAccessCard()
+                        ai.antigem.ui.agents.AgyCompactionCard()
                         ai.antigem.ui.agents.AgyUninstallCard()
                     }
                     SettingsSection.AGY_CLOUD -> Column(

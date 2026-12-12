@@ -185,6 +185,53 @@ class AgyConversationService {
         }
     }
 
+    data class ForkBeforeStepResult(
+        val newCascadeId: String,
+        val stepCountAfterFork: Int
+    )
+
+    /**
+     * Forks [sourceCascadeId] into a brand-new cascade truncated right BEFORE [targetUserStepIndex],
+     * leaving [sourceCascadeId] completely untouched.
+     *
+     * Passes [targetUserStepIndex] to ForkConversation so both exclusive (`[0, idx)`) and inclusive
+     * (`[0, idx]`) daemon implementations keep the full prefix `0 until targetUserStepIndex`; if the
+     * daemon also kept [targetUserStepIndex] or later steps, only the NEW cascade is reverted.
+     */
+    suspend fun forkConversationBeforeStep(
+        sourceCascadeId: String,
+        targetUserStepIndex: Int,
+        modelEnum: String = "",
+        hubUrl: String = AuthPreferences.currentHubUrl
+    ): Result<ForkBeforeStepResult> = withContext(Dispatchers.IO) {
+        val forkRes = forkConversation(
+            sourceCascadeId = sourceCascadeId,
+            forkAtStepIndex = targetUserStepIndex,
+            hubUrl = hubUrl
+        )
+        if (forkRes.isFailure) {
+            return@withContext Result.failure(forkRes.exceptionOrNull() ?: Exception("Fork failed"))
+        }
+        val newId = forkRes.getOrThrow()
+        if (newId.isBlank()) {
+            return@withContext Result.failure(Exception("Fork returned empty conversation ID"))
+        }
+        var stepsAfter = getRawStepCount(newId, hubUrl)
+        if (stepsAfter == 0) {
+            kotlinx.coroutines.delay(100L)
+            stepsAfter = getRawStepCount(newId, hubUrl)
+        }
+        if (stepsAfter > targetUserStepIndex) {
+            val revRes = revertUserMessage(newId, modelEnum, targetUserStepIndex, hubUrl)
+            if (revRes.isFailure) {
+                deleteCascadeTrajectory(newId, hubUrl)
+                return@withContext Result.failure(revRes.exceptionOrNull() ?: Exception("Could not trim forked branch"))
+            }
+            stepsAfter = getRawStepCount(newId, hubUrl)
+        }
+        Result.success(ForkBeforeStepResult(newCascadeId = newId, stepCountAfterFork = stepsAfter))
+    }
+
     /**
      * Deletes a conversation trajectory from daemon storage
      */

@@ -244,6 +244,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val hasReceivedInitialSync = agyBackend.hasReceivedInitialSync
     val isConversationsLoading = agyBackend.isConversationsLoading
     val artifacts = agyBackend.artifacts
+    val agyBranchSlots = agyBackend.branchSlots
+    val pendingBranchEdit = agyBackend.pendingBranchEdit
     val pendingApprovals = agyBackend.pendingApprovals
     val isStreaming = byAgent(agyBackend.isStreaming, claudeBackend.isStreaming, openCodeBackend.isStreaming, codexBackend.isStreaming, localBackend.isStreaming, dshBackend.isStreaming)
     val availableModels = byAgent(agyBackend.availableModels, claudeBackend.availableModels, openCodeBackend.availableModels, codexBackend.availableModels, localBackend.availableModels, dshBackend.availableModels)
@@ -638,7 +640,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startPersistentStream(conversationId: String) = agyBackend.startPersistentStream(conversationId)
     fun deleteConversation(id: String) {
-        when (agentOf(id)) {
+        val agent = agentOf(id)
+        val deletedIds = if (agent == AgentKind.AGY) agyBackend.branchSnapshot.value.allCascadeIdsInTree(id) else setOf(id)
+        when (agent) {
             AgentKind.CLAUDE -> claudeBackend.deleteConversation(id)
             AgentKind.OPENCODE -> openCodeBackend.deleteConversation(id)
             AgentKind.CODEX -> codexBackend.deleteConversation(id)
@@ -646,17 +650,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             AgentKind.DSH -> dshBackend.deleteConversation(id)
             AgentKind.AGY -> agyBackend.deleteConversation(id)
         }
-        // files the app copied for this chat go with it (never the user's own files picked in Files)
-        val copies = ai.antigem.data.files.AttachedFiles.takeCopiesOf(getApplication(), id)
-        if (copies.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) { ai.antigem.data.files.FileExplorerApi.delete(copies) }
-        // Jarvis forgets it too: a deleted Jarvis chat is replaced by a new one on the next message
-        ai.antigem.data.jarvis.JarvisController.onChatDeleted(id)
-        // Agent memory: its history file goes too (memories it saved stay)
-        ai.antigem.data.memory.MemorySync.onChatDeleted(id)
-        // its home-screen shortcut is greyed out, and it leaves the app icon's menu
-        ai.antigem.data.homescreen.HomeShortcuts.onChatDeleted(getApplication(), id)
-        // its kept newest part (shown while a chat opened before loads) goes too, in memory and on disk
-        ChatTails.forget(id)
+        for (cid in deletedIds) {
+            // files the app copied for this chat go with it (never the user's own files picked in Files)
+            val copies = ai.antigem.data.files.AttachedFiles.takeCopiesOf(getApplication(), cid)
+            if (copies.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) { ai.antigem.data.files.FileExplorerApi.delete(copies) }
+            // Jarvis forgets it too: a deleted Jarvis chat is replaced by a new one on the next message
+            ai.antigem.data.jarvis.JarvisController.onChatDeleted(cid)
+            // Agent memory: its history file goes too (memories it saved stay)
+            ai.antigem.data.memory.MemorySync.onChatDeleted(cid)
+            // its home-screen shortcut is greyed out, and it leaves the app icon's menu
+            ai.antigem.data.homescreen.HomeShortcuts.onChatDeleted(getApplication(), cid)
+            // its kept newest part (shown while a chat opened before loads) goes too, in memory and on disk
+            ChatTails.forget(cid)
+        }
     }
     fun forkConversation(id: String) {
         flushMemoryWait()
@@ -742,11 +748,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val normal = intercepted === expanded
         // ...unless the message starts with the agent's own command: then it goes after the command, or waits
         val placement = if (normal) hiddenPlacement(typed) else HiddenPlacement.FRONT
+        val pendingBranch = if (!isClaudeActive && !isOpenCodeActive && !isCodexActive && !isLocalActive && !isDshActive) {
+            agyBackend.pendingBranchEdit.value?.takeIf { it.sourceConversation.id == chatId }
+        } else null
+        val contextChatId = if (pendingBranch?.isFirstUserMsg == true) null else chatId
+        val hasEarlierOverride = pendingBranch?.let { !it.isFirstUserMsg }
         val send: (String?) -> Unit = { memory ->
             val prompt = when {
                 !normal -> intercepted
                 placement == HiddenPlacement.HOLD -> expanded
-                else -> withGlobalContext(chatId, expanded, after = placement == HiddenPlacement.AFTER)
+                else -> withGlobalContext(contextChatId, expanded, after = placement == HiddenPlacement.AFTER, hasEarlierOverride = hasEarlierOverride)
             }
             dispatch(when {
                 memory == null -> prompt
@@ -758,19 +769,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // waits for it briefly); messages typed meanwhile go after it, in order
         memoryWait?.let { w -> w.queue += send; return }
         val conv = currentConversation.value
-        val hasEarlier = messages.value.any { m -> m.role == MessageRole.USER }
+        val hasEarlier = hasEarlierOverride ?: messages.value.any { m -> m.role == MessageRole.USER }
         // (not an Antigravity cloud chat: it runs in Google's cloud and cannot read the memory files)
-        if (!normal || conv == null || conv.cloudProjectId != null || !ai.antigem.data.memory.AgentMemory.wants(conv.agent, chatId, hasEarlier)) {
+        if (!normal || conv == null || conv.cloudProjectId != null || !ai.antigem.data.memory.AgentMemory.wants(conv.agent, contextChatId, hasEarlier)) {
             send(null)
             return
         }
         // a command that goes alone: the memory text waits for the next message too
         if (placement == HiddenPlacement.HOLD) {
-            resendMemoryLater(chatId)
+            resendMemoryLater(contextChatId)
             send(null)
             return
         }
-        val wait = MemoryWait(chatId).also { it.queue += send }
+        val wait = MemoryWait(contextChatId).also { it.queue += send }
         memoryWait = wait
         wait.job = viewModelScope.launch {
             val memory = kotlinx.coroutines.withTimeoutOrNull(ai.antigem.data.memory.AgentMemory.waitMs() + 500) {
@@ -879,8 +890,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * Settings → Agents → Global context, hidden in front of the message ([after]: behind it); a new chat is
      * remembered once it has its id.
      */
-    private fun withGlobalContext(chatId: String?, text: String, after: Boolean = false): String {
-        val hasEarlier = messages.value.any { m -> m.role == MessageRole.USER }
+    private fun withGlobalContext(chatId: String?, text: String, after: Boolean = false, hasEarlierOverride: Boolean? = null): String {
+        val hasEarlier = hasEarlierOverride ?: messages.value.any { m -> m.role == MessageRole.USER }
         val (prompt, fingerprint) = ai.antigem.data.context.GlobalContext.wrap(chatId, hasEarlier, text, after)
         if (fingerprint != null && chatId.isNullOrBlank()) {
             viewModelScope.launch {
@@ -961,6 +972,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 setDraft(after, androidx.compose.ui.text.input.TextFieldValue(text, androidx.compose.ui.text.TextRange(text.length)))
             }
         }
+    }
+
+    /** Antigravity: edit any user message by creating a new sibling branch when sent (original replies stay intact). */
+    fun startBranchEditAgyMessage(targetMsg: ChatMessage, onRestored: (String) -> Unit) {
+        val restored: (String) -> Unit = {
+            restoreAttachedFiles(it)
+            onRestored(editableText(it))
+        }
+        agyBackend.startBranchEdit(targetMsg, restored)
+    }
+
+    fun cancelBranchEdit() {
+        agyBackend.cancelBranchEdit()
+    }
+
+    fun switchAgyBranch(targetCascadeId: String) {
+        flushMemoryWait()
+        claudeBackend.detach()
+        openCodeBackend.detach()
+        codexBackend.detach()
+        localBackend.detach()
+        dshBackend.detach()
+        agyBackend.switchBranch(targetCascadeId)
     }
 
     /** Claude: edit a sent prompt in a copy of the chat that ends before it; optionally restore the files changed since. */
@@ -1139,9 +1173,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * show here when the user chose so (Settings → Jarvis: none, their own Jarvis text chats, or all Jarvis chats).
      */
     val conversations: StateFlow<List<Conversation>> = combine(
-        // Teams' own chats (a member's seat in a group, side chats, tasks) are not listed; DMs the user opened are
-        combine(allConversations, ai.antigem.data.agent.HiddenChats.hiddenFromList) { all, hidden ->
-            if (hidden.isEmpty()) all else all.filter { it.id !in hidden }
+        // Teams' own chats (a member's seat in a group, side chats, tasks) are not listed; DMs the user opened are.
+        // Antigravity branch-tree siblings collapse into a single row representing the tree's active branch.
+        combine(
+            allConversations,
+            ai.antigem.data.agent.HiddenChats.hiddenFromList,
+            agyBackend.branchSnapshot,
+            store.currentConversation
+        ) { all, hidden, branchSnap, openConv ->
+            if (hidden.isEmpty() && branchSnap.trees.isEmpty()) return@combine all
+            val agyLiveIds = if (branchSnap.trees.isEmpty()) emptySet()
+                else all.asSequence().filter { it.agent == AgentKind.AGY }.map { it.id }.toSet()
+            val openAgyId = openConv?.takeIf { it.agent == AgentKind.AGY }?.id
+            val branchHidden = branchSnap.hiddenBranchIds(agyLiveIds, openAgyId)
+            val allById = if (branchSnap.trees.isEmpty()) emptyMap() else all.associateBy { it.id }
+            val filtered = all.asSequence()
+                .filter { it.id !in hidden && it.id !in branchHidden }
+                .map { c -> if (c.agent == AgentKind.AGY && branchSnap.trees.isNotEmpty()) branchSnap.normalizeSidebarRow(c, allById) else c }
+                .toList()
+            if (branchSnap.trees.isEmpty()) filtered else filtered.sortedByDescending { it.updatedAt }
         },
         ai.antigem.data.jarvis.JarvisPreferences.chatIds, ai.antigem.data.jarvis.JarvisPreferences.enabled.state,
         ai.antigem.data.jarvis.JarvisPreferences.jarvisInAll.state, ai.antigem.data.jarvis.JarvisManagers.managers

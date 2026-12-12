@@ -52,6 +52,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -522,6 +523,38 @@ fun ChatScreen(
         .collectAsState(initial = feedSource.value)
     val messages by remember(screenFeedState) { derivedStateOf(referentialEqualityPolicy()) { screenFeedState.value.messages } }
     val artifacts by viewModel.artifacts.collectAsState()
+    val agyBranchSlots by viewModel.agyBranchSlots.collectAsState()
+    val pendingBranchEdit by viewModel.pendingBranchEdit.collectAsState()
+    val branchSlotByMsgId = remember(messages, agyBranchSlots, isAgyChat, currentConv?.id) {
+        if (!isAgyChat || agyBranchSlots.isEmpty() || messages.isEmpty()) emptyMap()
+        else {
+            val convId = currentConv?.id.orEmpty()
+            val hasOlder = convId.isNotBlank() && viewModel.hasOlderMessages(convId)
+            val firstUserMsgId = if (!hasOlder) messages.firstOrNull { it.role == MessageRole.USER }?.id else null
+            val firstTurnSlot = agyBranchSlots.firstOrNull { it.isFirstUserTurn }
+            val byStep = agyBranchSlots.filterNot { it.isFirstUserTurn }.associateBy { it.displayStepIndex }
+            buildMap<String, ai.antigem.data.agent.agy.BranchSlotInfo> {
+                var currentTurnSlot: ai.antigem.data.agent.agy.BranchSlotInfo? = null
+                for (m in messages) {
+                    when (m.role) {
+                        MessageRole.USER -> {
+                            val matched = if (m.id == firstUserMsgId && firstTurnSlot != null) {
+                                firstTurnSlot
+                            } else {
+                                m.stepIndex?.let { byStep[it] }
+                            }
+                            currentTurnSlot = matched
+                            if (matched != null) put(m.id, matched)
+                        }
+                        MessageRole.ASSISTANT -> {
+                            currentTurnSlot?.let { put(m.id, it) }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
     val selectedModelId by viewModel.selectedModelId.collectAsState()
     val availableModels by viewModel.availableModels.collectAsState()
     val enabledModels by viewModel.enabledModels.collectAsState()
@@ -3019,17 +3052,27 @@ fun ChatScreen(
                                                     isDevModeEnabled = isDevModeEnabled,
                                                     // (dsh can't take a sent message back)
                                                     canEdit = !isReadOnlyChat && !ai.antigem.ui.dsh.dshChatOnScreenNow(),
+                                                    editAsBranch = isAgyChat,
+                                                    branchSlot = branchSlotByMsgId[feedItem.message.id],
+                                                    onSwitchBranch = { targetId -> viewModel.switchAgyBranch(targetId) },
                                                     onEdit = { targetMsg ->
-                                                        // asks first when replies follow this prompt (editing deletes them):
-                                                        // judged on the messages on screen when tapped, so the row doesn't
-                                                        // depend on the message list (it changes on every streamed word)
-                                                        val rows = latestRowMessages
-                                                        val willDeleteOutput = rows.indexOfFirst { it.id == feedItem.message.id } < rows.lastIndex
-                                                        if (willDeleteOutput) {
-                                                            pendingMessageAction = PendingMessageAction(MessageActionType.EDIT, targetMsg)
-                                                        } else {
-                                                            viewModel.revertAndEditLastUserMessage(targetMsg) { restoredText ->
+                                                        if (isAgyChat) {
+                                                            // Non-destructive in-conversation branch edit: restores prompt without deleting replies
+                                                            viewModel.startBranchEditAgyMessage(targetMsg) { restoredText ->
                                                                 inputState.setTextAndPlaceCursorAtEnd(restoredText)
+                                                            }
+                                                        } else {
+                                                            // asks first when replies follow this prompt (editing deletes them):
+                                                            // judged on the messages on screen when tapped, so the row doesn't
+                                                            // depend on the message list (it changes on every streamed word)
+                                                            val rows = latestRowMessages
+                                                            val willDeleteOutput = rows.indexOfFirst { it.id == feedItem.message.id } < rows.lastIndex
+                                                            if (willDeleteOutput) {
+                                                                pendingMessageAction = PendingMessageAction(MessageActionType.EDIT, targetMsg)
+                                                            } else {
+                                                                viewModel.revertAndEditLastUserMessage(targetMsg) { restoredText ->
+                                                                    inputState.setTextAndPlaceCursorAtEnd(restoredText)
+                                                                }
                                                             }
                                                         }
                                                     },
@@ -3111,7 +3154,10 @@ fun ChatScreen(
                                                     showRawPayloadDialog = payloadJson
                                                 },
                                                 onShowArtifacts = { showArtifactsDrawer = true },
-                                                artifactsCount = artifacts.size
+                                                artifactsCount = artifacts.size,
+                                                branchSlot = branchSlotByMsgId[feedItem.message.id],
+                                                onSwitchBranch = { targetId -> viewModel.switchAgyBranch(targetId) },
+                                                regenerateAsBranch = isAgyChat
                                             )
                                         }
                                         is ChatFeedItem.StreamingMessage -> {
@@ -3396,6 +3442,67 @@ fun ChatScreen(
 
                 // Active Read Aloud Mini-Bar (Pause / Stop / Speed for both full replies and selected text)
                 ai.antigem.ui.components.ChatReadAloudBar(visible = !inputExpanded)
+
+                // Pending Branch Edit Banner: editing an older AGY message creates a new sibling branch on send
+                AnimatedVisibility(
+                    visible = isAgyChat && pendingBranchEdit != null && !inputExpanded,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 3.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, ClaudeTerracotta.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.CallSplit,
+                                    contentDescription = null,
+                                    tint = ClaudeTerracotta,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = L.chat.screen.editingAsANewBranchOriginal,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    viewModel.cancelBranchEdit()
+                                    viewModel.clearDraft(activeConversationKey)
+                                    inputState.clearText()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = L.common.cancel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ClaudeTerracotta
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Dynamic Bridge / Project / Model Initialization Banner
                 AnimatedVisibility(

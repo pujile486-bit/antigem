@@ -38,6 +38,7 @@ import exa.language_server_pb.CascadePlannerConfig
 import exa.language_server_pb.CascadeReadUrlContentInteraction
 import exa.language_server_pb.CascadeToolConfig
 import exa.language_server_pb.CascadeUserInteraction
+import exa.language_server_pb.CheckpointConfig
 import exa.language_server_pb.ConversationHistoryConfig
 import exa.language_server_pb.CortexTrajectorySource
 import exa.language_server_pb.CustomAgentSpec
@@ -146,7 +147,9 @@ class AgyChatService {
         cloud: Boolean = false,
         // Antigravity slash commands (`/compact`, `/goal` …) as scope items: the hub runs a command only when its item
         // comes first, before any text (plain "/compact" text is just a prompt)
-        leadingItems: List<TextOrScopeItem> = emptyList()
+        leadingItems: List<TextOrScopeItem> = emptyList(),
+        // Client checkpoint / auto-compaction override: DEFAULT (server default), LIMIT_1M, or MANUAL
+        compactionMode: String = AuthPreferences.COMPACTION_DEFAULT
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val resolvedModelStr = resolveModelEnum(modelEnum)
         val modelProto = toModelProto(resolvedModelStr)
@@ -176,6 +179,25 @@ class AgyChatService {
             )
         }
 
+        val checkpointOverride = when (compactionMode) {
+            AuthPreferences.COMPACTION_1M -> CheckpointConfig(
+                token_threshold = 950_000,
+                max_token_limit = 1_000_000,
+                enabled = true,
+                context_window = "1M"
+            )
+            AuthPreferences.COMPACTION_MANUAL -> CheckpointConfig(
+                token_threshold = 0,
+                max_token_limit = 0,
+                enabled = false
+            )
+            else -> null
+        }
+        val truncationThresholdOverride = when (compactionMode) {
+            AuthPreferences.COMPACTION_1M -> 1_000_000
+            else -> 0
+        }
+
         val req = SendUserCascadeMessageRequest(
             cascade_id = cascadeId,
             // a bare command goes alone: any text after it is a message the agent answers once the command ran
@@ -191,11 +213,13 @@ class AgyChatService {
                         ),
                         notify_user = NotifyUserConfig()
                     ),
+                    truncation_threshold_tokens = truncationThresholdOverride,
                     requested_model = if (modelProto != null) ModelOrAlias(model = modelProto) else null,
                     plan_model = if (cloud && modelProto != null) modelProto else Model.MODEL_UNSPECIFIED,
                     use_ai_credits = false,
                     supports_latex_rendering = true
                 ),
+                checkpoint_config = checkpointOverride,
                 executor_config = CascadeExecutorConfig(use_core_direct = true),
                 conversation_history_config = ConversationHistoryConfig()
             ),

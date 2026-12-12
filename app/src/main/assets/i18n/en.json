@@ -11587,7 +11587,22 @@
     "codex.settings.uninstallCodex": "Uninstall Codex",
     "agents.agentUninstallUi.confirmUninstallOfAgent": "Confirm uninstall of {agent}",
     "agents.agentUninstallUi.toConfirmUninstallingAgentYourChats": "To confirm uninstalling {agent} (your chats, settings, and logins will be kept), type the confirmation phrase exactly as shown below:",
-    "agents.agentUninstallUi.toConfirmUninstallingAgentAndPermanently": "To confirm uninstalling {agent} and permanently deleting its chats, settings, and login data, type the confirmation phrase exactly as shown below:"
+    "agents.agentUninstallUi.toConfirmUninstallingAgentAndPermanently": "To confirm uninstalling {agent} and permanently deleting its chats, settings, and login data, type the confirmation phrase exactly as shown below:",
+    "agent.agyChatBackend.couldNotCreateBranchError": "Could not create branch: {error}",
+    "components.messageBubble.previousBranch": "Previous branch",
+    "components.messageBubble.nextBranch": "Next branch",
+    "components.messageBubble.branchCurrentOfTotal": "Branch {current} of {total}",
+    "components.messageBubble.regenerateInANewBranchThe": "Regenerate in a new branch? The current reply and everything after it will be kept.",
+    "components.messageBubble.editAsNewBranch": "Edit as new branch",
+    "chat.screen.editingAsANewBranchOriginal": "Editing as a new branch (original replies stay saved)",
+    "agents.agyCompactionCard.autoCompaction": "Auto-compaction",
+    "agents.agyCompactionCard.controlsWhenAntigravityCompactsLongChats": "Controls when Antigravity compacts long chats. Whether the daemon accepts client overrides depends on the model and agy version.",
+    "agents.agyCompactionCard.defaultServer": "Default (server)",
+    "agents.agyCompactionCard.followTheModelsBuiltInLimit": "Follow the model's built-in limit (e.g. 512k)",
+    "agents.agyCompactionCard.n1mContext": "1M context",
+    "agents.agyCompactionCard.requestAutoCompactionNear1000": "Request auto-compaction near 1,000,000 tokens",
+    "agents.agyCompactionCard.manualOnlyCompact": "Manual only (/compact)",
+    "agents.agyCompactionCard.disableAutomaticCheckpointsUseCompact": "Disable automatic checkpoints; use /compact manually when needed"
   },
   "notes": {
     "settings.language.aiOff": "Segmented button: the agent picks its reply language",

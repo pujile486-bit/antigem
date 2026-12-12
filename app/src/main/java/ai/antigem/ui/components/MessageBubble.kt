@@ -62,6 +62,8 @@ import ai.antigem.domain.model.ChatMessage
 import ai.antigem.domain.model.MessageRole
 import ai.antigem.theme.ClaudeTerracotta
 import ai.antigem.theme.GeminiBlue
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.HeadsetMic
 import kotlinx.coroutines.delay
 import java.text.NumberFormat
@@ -404,6 +406,11 @@ fun UserMessageBubble(
     checkpoint: ai.antigem.data.checkpoint.CheckpointSummary? = null,
     /** Opens "go back to before this message" (files and/or chat). */
     onRestoreCheckpoint: ((ChatMessage) -> Unit)? = null,
+    /** In-conversation branch switcher info when this user turn has sibling branches. */
+    branchSlot: ai.antigem.data.agent.agy.BranchSlotInfo? = null,
+    onSwitchBranch: ((String) -> Unit)? = null,
+    /** True when editing creates a non-destructive sibling branch instead of deleting following turns. */
+    editAsBranch: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -464,7 +471,7 @@ fun UserMessageBubble(
                             true
                         })
                         add(CustomAccessibilityAction(L.components.messageBubble.viewFullPrompt) { showFullPrompt = true; true })
-                        if (canEdit) add(CustomAccessibilityAction(L.components.messageBubble.undoAndEditPrompt) { onEdit(message); true })
+                        if (canEdit) add(CustomAccessibilityAction(if (editAsBranch) L.components.messageBubble.editAsNewBranch else L.components.messageBubble.undoAndEditPrompt) { onEdit(message); true })
                         if (checkpoint != null && onRestoreCheckpoint != null) {
                             add(CustomAccessibilityAction(L.components.messageBubble.restoreToBeforeThisMessage) { onRestoreCheckpoint(message); true })
                         }
@@ -625,28 +632,41 @@ fun UserMessageBubble(
             }
         }
 
-        // a project checkpoint was saved right before this message: one tap to go back to it
-        if (checkpoint != null && onRestoreCheckpoint != null) {
+        // In-conversation branch switcher (< 1 / 2 >) and/or project restore point pill
+        if ((branchSlot != null && branchSlot.totalCount > 1 && onSwitchBranch != null) || (checkpoint != null && onRestoreCheckpoint != null)) {
             Row(
-                modifier = Modifier
-                    .padding(top = 5.dp, end = 2.dp)
-                    .clip(RoundedCornerShape(50))
-                    .clickable(role = Role.Button) { onRestoreCheckpoint(message) }
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.padding(top = 5.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.History,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
-                    modifier = Modifier.size(12.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = L.components.messageBubble.restorePoint,
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                )
+                if (branchSlot != null && branchSlot.totalCount > 1 && onSwitchBranch != null) {
+                    BranchSwitcherRow(
+                        branchSlot = branchSlot,
+                        onSwitchBranch = onSwitchBranch
+                    )
+                }
+                if (checkpoint != null && onRestoreCheckpoint != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(role = Role.Button) { onRestoreCheckpoint(message) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = L.components.messageBubble.restorePoint,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                        )
+                    }
+                }
             }
         }
 
@@ -721,7 +741,7 @@ fun UserMessageBubble(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
-                        contentDescription = L.components.messageBubble.undoAndEditPrompt,
+                        contentDescription = if (editAsBranch) L.components.messageBubble.editAsNewBranch else L.components.messageBubble.undoAndEditPrompt,
                         tint = ClaudeTerracotta,
                         modifier = Modifier.size(15.dp)
                     )
@@ -770,6 +790,62 @@ fun UserMessageBubble(
 }
 
 @Composable
+fun BranchSwitcherRow(
+    branchSlot: ai.antigem.data.agent.agy.BranchSlotInfo,
+    onSwitchBranch: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val prevId = branchSlot.prevTargetCascadeId
+    val nextId = branchSlot.nextTargetCascadeId
+    val currentLabel = branchSlot.currentIndex + 1
+    val totalLabel = branchSlot.totalCount
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(onSurface.copy(alpha = 0.06f))
+            .padding(horizontal = 2.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = { if (prevId != null) onSwitchBranch(prevId) },
+            enabled = prevId != null,
+            modifier = Modifier.a11yMinTouchTarget(LocalTalkBackOn.current).size(24.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ChevronLeft,
+                contentDescription = L.components.messageBubble.previousBranch,
+                tint = onSurface.copy(alpha = if (prevId != null) 0.7f else 0.22f),
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        Text(
+            text = "$currentLabel / $totalLabel",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = onSurface.copy(alpha = 0.65f),
+            modifier = Modifier
+                .padding(horizontal = 3.dp)
+                .semantics {
+                    contentDescription = L.components.messageBubble.branchCurrentOfTotal(currentLabel, totalLabel)
+                }
+        )
+        IconButton(
+            onClick = { if (nextId != null) onSwitchBranch(nextId) },
+            enabled = nextId != null,
+            modifier = Modifier.a11yMinTouchTarget(LocalTalkBackOn.current).size(24.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = L.components.messageBubble.nextBranch,
+                tint = onSurface.copy(alpha = if (nextId != null) 0.7f else 0.22f),
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
 fun AssistantMessageFooter(
     message: ChatMessage,
     isDevModeEnabled: Boolean = false,
@@ -781,6 +857,11 @@ fun AssistantMessageFooter(
     canRetry: Boolean = true,
     /** The token, cache and time stats above the actions (Settings → Appearance). */
     showStats: Boolean = true,
+    /** In-conversation branch switcher info for this reply's turn. */
+    branchSlot: ai.antigem.data.agent.agy.BranchSlotInfo? = null,
+    onSwitchBranch: ((String) -> Unit)? = null,
+    /** True when regenerating creates a non-destructive sibling branch. */
+    regenerateAsBranch: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -848,7 +929,8 @@ fun AssistantMessageFooter(
                     title = { Text(L.components.messageBubble.regenerateResponse2, fontWeight = FontWeight.Bold) },
                     text = {
                         Text(
-                            L.components.messageBubble.theSameMessageIsSentAgain,
+                            if (regenerateAsBranch) L.components.messageBubble.regenerateInANewBranchThe
+                            else L.components.messageBubble.theSameMessageIsSentAgain,
                             fontSize = 14.sp
                         )
                     },
@@ -891,6 +973,14 @@ fun AssistantMessageFooter(
                         modifier = Modifier.size(16.dp)
                     )
                 }
+            }
+
+            if (branchSlot != null && branchSlot.totalCount > 1 && onSwitchBranch != null) {
+                Spacer(modifier = Modifier.width(6.dp))
+                BranchSwitcherRow(
+                    branchSlot = branchSlot,
+                    onSwitchBranch = onSwitchBranch
+                )
             }
         }
     }

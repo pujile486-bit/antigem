@@ -99,6 +99,10 @@ class AuthPreferences(private val context: Context) {
         val TERMINAL_SESSION_SHORTCUTS = stringPreferencesKey("terminal_session_shortcuts")
         val TERMINAL_CHAR_BASED_INPUT = androidx.datastore.preferences.core.booleanPreferencesKey("terminal_char_based_input")
         val COMMAND_AUTO_EXECUTION_POLICY = stringPreferencesKey("command_auto_execution_policy")
+        val AGY_COMPACTION_MODE = stringPreferencesKey("agy_compaction_mode")
+        const val COMPACTION_DEFAULT = "DEFAULT"
+        const val COMPACTION_1M = "LIMIT_1M"
+        const val COMPACTION_MANUAL = "MANUAL"
         val COMMAND_SANDBOX_ENABLED = androidx.datastore.preferences.core.booleanPreferencesKey("command_sandbox_enabled")
         val REQUIRE_APPROVAL_FOR_FILE_EDITS = androidx.datastore.preferences.core.booleanPreferencesKey("require_approval_for_file_edits")
         val DEFAULT_APPROVAL_SCOPE = stringPreferencesKey("default_approval_scope")
@@ -686,6 +690,9 @@ class AuthPreferences(private val context: Context) {
     val commandAutoExecutionPolicy: Flow<String> = context.dataStore.data.map {
         it[COMMAND_AUTO_EXECUTION_POLICY] ?: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"
     }
+    val agyCompactionMode: Flow<String> = context.dataStore.data.map {
+        it[AGY_COMPACTION_MODE] ?: COMPACTION_DEFAULT
+    }
     val commandSandboxEnabled: Flow<Boolean> = context.dataStore.data.map {
         it[COMMAND_SANDBOX_ENABLED] ?: false
     }
@@ -1153,6 +1160,12 @@ class AuthPreferences(private val context: Context) {
     suspend fun setCommandAutoExecutionPolicy(policy: String) {
         context.dataStore.edit { prefs ->
             prefs[COMMAND_AUTO_EXECUTION_POLICY] = policy
+        }
+    }
+
+    suspend fun setAgyCompactionMode(mode: String) {
+        context.dataStore.edit { prefs ->
+            prefs[AGY_COMPACTION_MODE] = mode
         }
     }
 

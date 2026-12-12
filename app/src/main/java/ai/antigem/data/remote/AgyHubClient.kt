@@ -141,6 +141,14 @@ class AgyHubClient {
     ): Result<String> =
         conversationService.forkConversation(sourceCascadeId, forkAtStepIndex, hubUrl)
 
+    suspend fun forkConversationBeforeStep(
+        sourceCascadeId: String,
+        targetUserStepIndex: Int,
+        modelEnum: String = "",
+        hubUrl: String = AuthPreferences.currentHubUrl
+    ): Result<ai.antigem.data.remote.services.AgyConversationService.ForkBeforeStepResult> =
+        conversationService.forkConversationBeforeStep(sourceCascadeId, targetUserStepIndex, modelEnum, hubUrl)
+
     suspend fun deleteCascadeTrajectory(
         cascadeId: String,
         hubUrl: String = AuthPreferences.currentHubUrl
@@ -216,9 +224,10 @@ class AgyHubClient {
         clientMessageId: String? = null,
         rawMedia: List<exa.language_server_pb.Media> = emptyList(),
         cloud: Boolean = false,
-        leadingItems: List<exa.language_server_pb.TextOrScopeItem> = emptyList()
+        leadingItems: List<exa.language_server_pb.TextOrScopeItem> = emptyList(),
+        compactionMode: String = AuthPreferences.COMPACTION_DEFAULT
     ): Result<Unit> =
-        chatService.sendUserPrompt(cascadeId, text, modelEnum, thinkingBudget, autoExecutionPolicy, media, hubUrl, deliveryStrategy, clientMessageId, rawMedia, cloud, leadingItems)
+        chatService.sendUserPrompt(cascadeId, text, modelEnum, thinkingBudget, autoExecutionPolicy, media, hubUrl, deliveryStrategy, clientMessageId, rawMedia, cloud, leadingItems, compactionMode)
 
     suspend fun deleteAgentMessage(cascadeId: String, messageId: String): Result<Unit> =
         chatService.deleteAgentMessage(cascadeId, messageId)

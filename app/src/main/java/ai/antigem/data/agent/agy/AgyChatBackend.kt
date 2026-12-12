@@ -85,6 +85,24 @@ class AgyChatBackend(
         AuthPreferences.currentHubUrl
     }
 
+    data class PendingBranchEdit(
+        val sourceConversation: Conversation,
+        val targetMessage: ChatMessage,
+        val targetStepIndex: Int,
+        val isFirstUserMsg: Boolean,
+        val previewText: String
+    )
+
+    val branchStore = AgyBranchStore(application)
+    val branchSnapshot: StateFlow<BranchStoreSnapshot> = branchStore.snapshot
+
+    val branchSlots: StateFlow<List<BranchSlotInfo>> = combine(branchSnapshot, _currentConversation) { snap, conv ->
+        if (conv != null && conv.agent == AgentKind.AGY) snap.slotsForConversation(conv.id) else emptyList()
+    }.stateIn(backendScope, SharingStarted.Eagerly, emptyList())
+
+    private val _pendingBranchEdit = MutableStateFlow<PendingBranchEdit?>(null)
+    val pendingBranchEdit: StateFlow<PendingBranchEdit?> = _pendingBranchEdit.asStateFlow()
+
     private val _hasReceivedInitialSync = MutableStateFlow(false)
     val hasReceivedInitialSync: StateFlow<Boolean> = _hasReceivedInitialSync.asStateFlow()
 
@@ -1328,6 +1346,8 @@ class AgyChatBackend(
 
     override fun startNewChat() {
         attachGen++
+        _pendingBranchEdit.value = null
+        keptEditAttachments = null
         persistentStreamJob?.cancel()
         persistentStreamJob = null
         activeStreamConversationId = null
@@ -1374,6 +1394,9 @@ class AgyChatBackend(
 
     override fun selectConversation(id: String) {
         attachGen++
+        _pendingBranchEdit.value = null
+        keptEditAttachments = null
+        branchStore.setActiveBranch(id)
         // opened again: its newest steps only, as on a first open (a chat already streaming keeps what it has)
         if (id != activeStreamConversationId) stepsWanted.remove(id)
         Log.d("CHAT_OPEN_DEBUG", "👉 [ChatViewModel.selectConversation] id=$id, activeStreamId=$activeStreamConversationId, isLoading=${_isLoadingConversation.value}, msgCount=${_messages.value.size}")
@@ -1624,6 +1647,9 @@ class AgyChatBackend(
                                         refreshQueuedMessages(conversationId)
 
                                         showEngineMessages(msgs, msgsVersion)
+                                        if (msgs.isNotEmpty()) {
+                                            branchStore.syncObservedUserSteps(conversationId, msgs, hasOlderHistory(conversationId))
+                                        }
                                         if (historyChunk) adoptChatModelFromHistory(conversationId, msgs)
                                     }
                                     if (msgs.isNotEmpty() && activeStreamConversationId == conversationId) {
@@ -1805,11 +1831,15 @@ class AgyChatBackend(
 
     override fun deleteConversation(id: String) {
         backendScope.launch {
-            _conversations.value = _conversations.value.filter { it.id != id }
-            knownDaemonCascadeIds.remove(id)
+            val allIds = branchStore.removeTreeFor(id)
+            _conversations.value = _conversations.value.filter { it.id !in allIds }
+            allIds.forEach { knownDaemonCascadeIds.remove(it) }
             val hubUrl = AuthPreferences.currentHubUrl
-            agyHubClient.deleteCascadeTrajectory(id, hubUrl)
-            if (_currentConversation.value?.id == id) {
+            for (cid in allIds) {
+                agyHubClient.deleteCascadeTrajectory(cid, hubUrl)
+            }
+            val curId = _currentConversation.value?.id
+            if (curId != null && curId in allIds) {
                 val remaining = _conversations.value
                 if (remaining.isNotEmpty()) {
                     selectConversation(remaining.first().id)
@@ -1823,15 +1853,26 @@ class AgyChatBackend(
     /** Renames a chat: the daemon stores the title in its annotations and the summaries stream pushes it back. */
     fun renameConversation(id: String, title: String) {
         val clean = title.trim().ifBlank { return }
-        val oldTitle = _conversations.value.find { it.id == id }?.title
-        _conversations.value = _conversations.value.map { if (it.id == id) it.copy(title = clean) else it }
-        _currentConversation.value?.let { if (it.id == id) _currentConversation.value = it.copy(title = clean) }
+        val treeIds = branchStore.snapshot.value.allCascadeIdsInTree(id)
+        val oldTitles = _conversations.value.filter { it.id in treeIds }.associate { it.id to it.title }
+        _conversations.value = _conversations.value.map { if (it.id in treeIds) it.copy(title = clean) else it }
+        _currentConversation.value?.let { if (it.id in treeIds) _currentConversation.value = it.copy(title = clean) }
         backendScope.launch {
-            agyHubClient.updateConversationTitle(id, clean, AuthPreferences.currentHubUrl).onFailure { e ->
-                Log.w("AgyChatBackend", "rename failed: ${e.message}")
-                if (oldTitle != null) {
-                    _conversations.value = _conversations.value.map { if (it.id == id && it.title == clean) it.copy(title = oldTitle) else it }
-                    _currentConversation.value?.let { if (it.id == id && it.title == clean) _currentConversation.value = it.copy(title = oldTitle) }
+            var firstErr: Throwable? = null
+            for (cid in treeIds) {
+                agyHubClient.updateConversationTitle(cid, clean, AuthPreferences.currentHubUrl).onFailure { e ->
+                    if (firstErr == null) firstErr = e
+                    Log.w("AgyChatBackend", "rename failed ($cid): ${e.message}")
+                }
+            }
+            firstErr?.let { e ->
+                _conversations.value = _conversations.value.map { c ->
+                    val old = oldTitles[c.id]
+                    if (old != null && c.title == clean) c.copy(title = old) else c
+                }
+                _currentConversation.value?.let { curr ->
+                    val old = oldTitles[curr.id]
+                    if (old != null && curr.title == clean) _currentConversation.value = curr.copy(title = old)
                 }
                 ai.antigem.ui.components.AppToastHelper.showToast(
                     L.agent.agyChatBackend.couldNotRenameMessage(e.message), ai.antigem.ui.components.ChatToastType.ERROR
@@ -1844,13 +1885,20 @@ class AgyChatBackend(
     fun setArchived(id: String, archived: Boolean) {
         val before = _conversations.value.find { it.id == id }?.archived ?: return
         if (before == archived) return
-        _conversations.value = _conversations.value.map { if (it.id == id) it.copy(archived = archived) else it }
-        _currentConversation.value?.let { if (it.id == id) _currentConversation.value = it.copy(archived = archived) }
+        val treeIds = branchStore.snapshot.value.allCascadeIdsInTree(id)
+        _conversations.value = _conversations.value.map { if (it.id in treeIds) it.copy(archived = archived) else it }
+        _currentConversation.value?.let { if (it.id in treeIds) _currentConversation.value = it.copy(archived = archived) }
         backendScope.launch {
-            agyHubClient.setConversationArchived(id, archived, AuthPreferences.currentHubUrl).onFailure { e ->
-                Log.w("AgyChatBackend", "archive failed: ${e.message}")
-                _conversations.value = _conversations.value.map { if (it.id == id) it.copy(archived = before) else it }
-                _currentConversation.value?.let { if (it.id == id) _currentConversation.value = it.copy(archived = before) }
+            var firstErr: Throwable? = null
+            for (cid in treeIds) {
+                agyHubClient.setConversationArchived(cid, archived, AuthPreferences.currentHubUrl).onFailure { e ->
+                    if (firstErr == null) firstErr = e
+                    Log.w("AgyChatBackend", "archive failed ($cid): ${e.message}")
+                }
+            }
+            firstErr?.let { e ->
+                _conversations.value = _conversations.value.map { if (it.id in treeIds) it.copy(archived = before) else it }
+                _currentConversation.value?.let { if (it.id in treeIds) _currentConversation.value = it.copy(archived = before) }
                 ai.antigem.ui.components.AppToastHelper.showToast(
                     if (archived) L.agent.agyChatBackend.couldNotArchiveError(e.message) else L.agent.agyChatBackend.couldNotUnarchiveError(e.message), ai.antigem.ui.components.ChatToastType.ERROR
                 )
@@ -2010,6 +2058,13 @@ class AgyChatBackend(
         keptEditAttachments = null
 
         val conv = _currentConversation.value ?: return
+        val pendingEdit = _pendingBranchEdit.value?.takeIf { it.sourceConversation.id == conv.id }
+        if (pendingEdit != null) {
+            _pendingBranchEdit.value = null
+            sendAsNewBranch(pendingEdit, finalPrompt, currentAtts, keptEdit)
+            return
+        }
+
         val userMsg = ChatMessage(
             conversationId = conv.id,
             role = MessageRole.USER,
@@ -2070,82 +2125,318 @@ class AgyChatBackend(
                 _conversations.value = newConversations.sortedByDescending { it.updatedAt }
             }
 
-            // Prepare media payload for all attachments (images, audio, files)
-            val mediaList = mutableListOf<ai.antigem.data.remote.AgyHubClient.AgyMediaItem>()
             val hubUrl = AuthPreferences.currentHubUrl
-            val kept = keptEdit?.await().orEmpty()
-            // files a cloud chat could not be sent (named to the agent in a hidden note)
-            val cloudFailed = mutableListOf<String>()
-
-            for (att in currentAtts.mapNotNull { if (kept.containsKey(it.id)) kept[it.id] else it }) {
-                // A file by path is already listed in the message's text. Its own path is never sent as Media.uri:
-                // the hub MOVES a file given that way, so only an image's shrunk copy goes (saved as a hub artifact)
-                if (att.reference && att.base64.isNullOrBlank()) {
-                    // a cloud chat runs in Google's cloud, where that path means nothing (its text has no file list):
-                    // the file itself goes with the message
-                    if (conv.isCloud && att.path.isNotBlank()) {
-                        val item = cloudFileMedia(att)
-                        if (item != null) mediaList.add(item) else cloudFailed.add(att.name.ifBlank { att.path.substringAfterLast('/') })
-                    }
-                    continue
-                }
-                var hostPath = if (!att.reference && att.path.isNotBlank() && !att.path.startsWith("/data/") && !att.path.startsWith("content://")) att.path else ""
-                val b64 = when {
-                    !att.base64.isNullOrBlank() -> att.base64
-                    att.path.isNotBlank() && java.io.File(att.path).exists() -> {
-                        android.util.Base64.encodeToString(java.io.File(att.path).readBytes(), android.util.Base64.NO_WRAP)
-                    }
-                    !att.localUri.isNullOrBlank() && java.io.File(android.net.Uri.parse(att.localUri).path ?: "").exists() -> {
-                        android.util.Base64.encodeToString(java.io.File(android.net.Uri.parse(att.localUri).path ?: "").readBytes(), android.util.Base64.NO_WRAP)
-                    }
-                    else -> null
-                }
-
-                val ext = (att.name.ifBlank { hostPath }).substringAfterLast('.', "").lowercase()
-                val resolvedMime = when {
-                    !att.mimeType.isNullOrBlank() -> att.mimeType
-                    att.isAudio -> "audio/mp4"
-                    att.isImage -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "image/jpeg"
-                    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-                }
-
-                if (hostPath.isBlank() && !b64.isNullOrBlank()) {
-                    try {
-                        val saveRes = agyHubClient.saveMediaAsArtifact(
-                            mimeType = resolvedMime,
-                            base64Data = b64,
-                            description = att.name,
-                            thumbnailBase64 = if (att.isImage) b64 else "",
-                            hubUrl = hubUrl
-                        )
-                        if (saveRes.isSuccess) {
-                            hostPath = saveRes.getOrThrow()
-                        }
-                    } catch (e: Exception) {
-                        Log.w("ChatViewModel", "SaveMediaAsArtifact failed: ${e.message}")
-                    }
-                }
-
-                val isImageOrAudio = resolvedMime.startsWith("image/") || resolvedMime.startsWith("audio/")
-                if (!b64.isNullOrBlank() || hostPath.isNotBlank()) {
-                    mediaList.add(
-                        ai.antigem.data.remote.AgyHubClient.AgyMediaItem(
-                            mimeType = resolvedMime,
-                            base64 = if (isImageOrAudio) (b64 ?: "") else "",
-                            durationSeconds = att.durationSeconds,
-                            description = att.name.ifBlank { if (att.isAudio) "Voice note" else if (att.isImage) "Image" else "Attachment" },
-                            uri = if (hostPath.isNotBlank()) hostPath else null,
-                            thumbnail = if (att.isImage) b64 else null
-                        )
-                    )
-                }
-            }
+            val (mediaList, cloudFailed) = prepareMediaPayload(updatedConv, currentAtts, keptEdit, hubUrl)
 
             executeStream(
                 updatedConv, updatedList.await(),
                 mediaItems = mediaList,
                 promptText = if (cloudFailed.isEmpty()) finalPrompt else finalPrompt + "\n\n" + cloudFilesMissingNote(cloudFailed),
                 queued = queued,
+                clientMessageId = clientMessageId
+            )
+        }
+    }
+
+    private suspend fun prepareMediaPayload(
+        conv: Conversation,
+        currentAtts: List<ChatAttachment>,
+        keptEdit: kotlinx.coroutines.Deferred<Map<String, ChatAttachment?>>?,
+        hubUrl: String
+    ): Pair<List<ai.antigem.data.remote.AgyHubClient.AgyMediaItem>, List<String>> {
+        val mediaList = mutableListOf<ai.antigem.data.remote.AgyHubClient.AgyMediaItem>()
+        val kept = keptEdit?.await().orEmpty()
+        // files a cloud chat could not be sent (named to the agent in a hidden note)
+        val cloudFailed = mutableListOf<String>()
+
+        for (att in currentAtts.mapNotNull { if (kept.containsKey(it.id)) kept[it.id] else it }) {
+            // A file by path is already listed in the message's text. Its own path is never sent as Media.uri:
+            // the hub MOVES a file given that way, so only an image's shrunk copy goes (saved as a hub artifact)
+            if (att.reference && att.base64.isNullOrBlank()) {
+                // a cloud chat runs in Google's cloud, where that path means nothing (its text has no file list):
+                // the file itself goes with the message
+                if (conv.isCloud && att.path.isNotBlank()) {
+                    val item = cloudFileMedia(att)
+                    if (item != null) mediaList.add(item) else cloudFailed.add(att.name.ifBlank { att.path.substringAfterLast('/') })
+                }
+                continue
+            }
+            var hostPath = if (!att.reference && att.path.isNotBlank() && !att.path.startsWith("/data/") && !att.path.startsWith("content://")) att.path else ""
+            val b64 = when {
+                !att.base64.isNullOrBlank() -> att.base64
+                att.path.isNotBlank() && java.io.File(att.path).exists() -> {
+                    android.util.Base64.encodeToString(java.io.File(att.path).readBytes(), android.util.Base64.NO_WRAP)
+                }
+                !att.localUri.isNullOrBlank() && java.io.File(android.net.Uri.parse(att.localUri).path ?: "").exists() -> {
+                    android.util.Base64.encodeToString(java.io.File(android.net.Uri.parse(att.localUri).path ?: "").readBytes(), android.util.Base64.NO_WRAP)
+                }
+                else -> null
+            }
+
+            val ext = (att.name.ifBlank { hostPath }).substringAfterLast('.', "").lowercase()
+            val resolvedMime = when {
+                !att.mimeType.isNullOrBlank() -> att.mimeType
+                att.isAudio -> "audio/mp4"
+                att.isImage -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "image/jpeg"
+                else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            }
+
+            if (hostPath.isBlank() && !b64.isNullOrBlank()) {
+                try {
+                    val saveRes = agyHubClient.saveMediaAsArtifact(
+                        mimeType = resolvedMime,
+                        base64Data = b64,
+                        description = att.name,
+                        thumbnailBase64 = if (att.isImage) b64 else "",
+                        hubUrl = hubUrl
+                    )
+                    if (saveRes.isSuccess) {
+                        hostPath = saveRes.getOrThrow()
+                    }
+                } catch (e: Exception) {
+                    Log.w("ChatViewModel", "SaveMediaAsArtifact failed: ${e.message}")
+                }
+            }
+
+            val isImageOrAudio = resolvedMime.startsWith("image/") || resolvedMime.startsWith("audio/")
+            if (!b64.isNullOrBlank() || hostPath.isNotBlank()) {
+                mediaList.add(
+                    ai.antigem.data.remote.AgyHubClient.AgyMediaItem(
+                        mimeType = resolvedMime,
+                        base64 = if (isImageOrAudio) (b64 ?: "") else "",
+                        durationSeconds = att.durationSeconds,
+                        description = att.name.ifBlank { if (att.isAudio) "Voice note" else if (att.isImage) "Image" else "Attachment" },
+                        uri = if (hostPath.isNotBlank()) hostPath else null,
+                        thumbnail = if (att.isImage) b64 else null
+                    )
+                )
+            }
+        }
+        return mediaList to cloudFailed
+    }
+
+    /**
+     * Switches the open chat to another cascade inside the same branch tree.
+     */
+    fun switchBranch(targetCascadeId: String) {
+        if (targetCascadeId.isBlank()) return
+        if (_currentConversation.value?.id == targetCascadeId && _pendingBranchEdit.value == null) return
+        _pendingBranchEdit.value = null
+        keptEditAttachments = null
+        branchStore.setActiveBranch(targetCascadeId)
+        selectConversation(targetCascadeId)
+    }
+
+    /**
+     * Enters non-destructive branch-edit mode for [targetMsg]: restores its text and attachments
+     * to the input box WITHOUT deleting or reverting anything on the daemon. Sending creates a new
+     * sibling branch; cancelling leaves the original conversation untouched.
+     */
+    fun startBranchEdit(targetMsg: ChatMessage, onRestored: (String) -> Unit) {
+        val conv = _currentConversation.value ?: return
+        val current = _messages.value
+        val index = current.indexOfFirst { it.id == targetMsg.id }
+        if (index < 0) return
+
+        val imageRegex = Regex("""\[Attached Image:\s*([^\]]+)\]\([^\)]+\)""", RegexOption.IGNORE_CASE)
+        val fileRegex = Regex("""\[Attached File:\s*([^\]]+)\]\([^\)]+\)""", RegexOption.IGNORE_CASE)
+        var cleanText = targetMsg.content
+            .replace(imageRegex, "")
+            .replace(fileRegex, "")
+            .trim()
+        if (cleanText == "Voice note" || cleanText == "Voice message") {
+            cleanText = ""
+        }
+
+        _attachments.value = targetMsg.attachments
+        val hubUrlForCopies = AuthPreferences.currentHubUrl
+        val keep = if (targetMsg.attachments.isEmpty()) null
+            else backendScope.async(Dispatchers.IO) { keepRestoredAttachments(targetMsg.attachments, hubUrlForCopies) }
+        keptEditAttachments = keep
+
+        val isFirstUserMsg = !hasOlderHistory(conv.id) &&
+            current.take(index).none { it.role == MessageRole.USER }
+
+        _pendingBranchEdit.value = PendingBranchEdit(
+            sourceConversation = conv,
+            targetMessage = targetMsg,
+            targetStepIndex = targetMsg.stepIndex ?: 0,
+            isFirstUserMsg = isFirstUserMsg,
+            previewText = cleanText.lines().firstOrNull { it.isNotBlank() }?.take(60) ?: ""
+        )
+
+        onRestored(cleanText)
+    }
+
+    fun cancelBranchEdit() {
+        if (_pendingBranchEdit.value == null) return
+        _pendingBranchEdit.value = null
+        keptEditAttachments = null
+        _attachments.value = emptyList()
+    }
+
+    /**
+     * Forks [pendingEdit.sourceConversation] right before [pendingEdit.targetStepIndex] (or starts a
+     * fresh sibling cascade for the first user turn), records the branch in [branchStore], switches
+     * the UI to the new branch, and sends [finalPrompt] — never mutating the original branch.
+     */
+    private fun sendAsNewBranch(
+        pendingEdit: PendingBranchEdit,
+        finalPrompt: String,
+        currentAtts: List<ChatAttachment>,
+        keptEdit: kotlinx.coroutines.Deferred<Map<String, ChatAttachment?>>?
+    ) {
+        val sourceConv = pendingEdit.sourceConversation
+        val sourceId = sourceConv.id
+        val targetStep = pendingEdit.targetStepIndex
+        val isFirst = pendingEdit.isFirstUserMsg
+
+        val currentMsgs = _messages.value
+        val targetMsgIdx = currentMsgs.indexOfFirst { it.id == pendingEdit.targetMessage.id }
+        val prefixMsgs = if (isFirst || targetMsgIdx <= 0) emptyList() else currentMsgs.take(targetMsgIdx)
+
+        persistentStreamJob?.cancel()
+        persistentStreamJob = null
+        _isStreaming.value = false
+        isPromptInFlight = false
+        _conversationError.value = null
+        _isLoadingConversation.value = true
+
+        val clientMessageId = UUID.randomUUID().toString()
+        val clientTag = ai.antigem.data.remote.services.AgyChatService.clientMsgTag(clientMessageId)
+
+        backendScope.launch {
+            val hubUrl = AuthPreferences.currentHubUrl
+            val modelToUse = if (_selectedModelId.value.isNotBlank()) {
+                ai.antigem.data.remote.AgyHubClient.resolveModelEnum(_selectedModelId.value)
+            } else {
+                (_enabledModels.value.firstOrNull()?.id ?: sourceConv.modelId)
+            }
+
+            val newConv: Conversation
+            val newOwnStep: Int
+            if (isFirst) {
+                val newId = UUID.randomUUID().toString()
+                val firstLine = ai.antigem.data.remote.PromptExpansion.collapse(finalPrompt).trim()
+                    .lines().firstOrNull { it.isNotBlank() } ?: L.agent.agyChatBackend.chat
+                val cleanTitle = firstLine.take(40) + if (firstLine.length > 40) "..." else ""
+                newConv = Conversation(
+                    id = newId,
+                    title = cleanTitle,
+                    modelId = modelToUse,
+                    sessionId = newId,
+                    workspaceUri = sourceConv.workspaceUri,
+                    cloudProjectId = sourceConv.cloudProjectId,
+                    updatedAt = System.currentTimeMillis()
+                )
+                newOwnStep = 0
+                branchStore.recordBranch(
+                    sourceCascadeId = sourceId,
+                    newCascadeId = newId,
+                    sourceTargetStepIndex = targetStep,
+                    newOwnStartStepIndex = newOwnStep,
+                    isFirstUserTurn = true
+                )
+            } else {
+                val forkRes = agyHubClient.forkConversationBeforeStep(
+                    sourceCascadeId = sourceId,
+                    targetUserStepIndex = targetStep,
+                    modelEnum = modelToUse,
+                    hubUrl = hubUrl
+                )
+                if (forkRes.isFailure) {
+                    val err = forkRes.exceptionOrNull()?.message ?: L.agent.agyChatBackend.unknownError
+                    Log.w("AgyChatBackend", "Branch fork failed for $sourceId@$targetStep: $err")
+                    withContext(Dispatchers.Main) {
+                        _isLoadingConversation.value = false
+                        ai.antigem.ui.components.AppToastHelper.showToast(
+                            L.agent.agyChatBackend.couldNotCreateBranchError(err),
+                            ai.antigem.ui.components.ChatToastType.ERROR
+                        )
+                        if (_currentConversation.value?.id == sourceId) {
+                            startPersistentStream(sourceId)
+                        }
+                    }
+                    return@launch
+                }
+                val forked = forkRes.getOrThrow()
+                val newId = forked.newCascadeId
+                newOwnStep = forked.stepCountAfterFork
+                knownDaemonCascadeIds.add(newId)
+                branchStore.recordBranch(
+                    sourceCascadeId = sourceId,
+                    newCascadeId = newId,
+                    sourceTargetStepIndex = targetStep,
+                    newOwnStartStepIndex = newOwnStep,
+                    isFirstUserTurn = false
+                )
+                newConv = sourceConv.copy(
+                    id = newId,
+                    sessionId = newId,
+                    modelId = modelToUse,
+                    updatedAt = System.currentTimeMillis(),
+                    isRunning = true,
+                    stepCount = newOwnStep,
+                    parentConversationId = null,
+                    nestingDepth = 0
+                )
+            }
+
+            val (mediaList, cloudFailed) = prepareMediaPayload(newConv, currentAtts, keptEdit, hubUrl)
+
+            val optimisticMsgs: List<ChatMessage> = withContext(Dispatchers.Main) {
+                attachGen++
+                activeStreamConversationId = newConv.id
+                currentAssistantMsgId = null
+                currentTurnStartStep = newOwnStep
+                totalStepsCount = newOwnStep
+                hasStartedRunning = false
+                hasSeenTurnActivity = false
+                currentTrajectoryId = ""
+                _streamRun.value = null
+                _queuedMessages.value = emptyList()
+                _currentConversation.value = newConv
+                rememberChatModel(newConv.id, modelToUse)
+                resetEngineNow(newConv.id)
+                ai.antigem.ui.components.ToolCallExpansionCache.setChat(newConv.id)
+                ai.antigem.ui.components.CodeBlockExpansionCache.setChat(newConv.id)
+                startOptimisticSend(newConv.id, clientTag)
+                _isLoadingConversation.value = false
+
+                val copiedPrefix = prefixMsgs.map { it.copy(conversationId = newConv.id) }
+                val newUserMsg = ChatMessage(
+                    id = "user_${newConv.id}_$newOwnStep",
+                    conversationId = newConv.id,
+                    role = MessageRole.USER,
+                    content = ai.antigem.data.remote.PromptExpansion.collapse(finalPrompt),
+                    sentContent = finalPrompt,
+                    attachments = currentAtts,
+                    stepIndex = newOwnStep
+                )
+                val initial = copiedPrefix + newUserMsg
+                _messages.value = initial
+                ai.antigem.ui.chat.ChatFeedCache.prewarm(initial)
+                initial
+            }
+
+            synchronized(summariesLock) {
+                val current = _conversations.value
+                val exists = current.any { it.id == newConv.id }
+                val row = steadyCloudTime(newConv)
+                val newConversations = if (exists) {
+                    current.map { if (it.id == row.id) row else it }
+                } else {
+                    listOf(row) + current
+                }
+                _conversations.value = newConversations.sortedByDescending { it.updatedAt }
+            }
+
+            executeStream(
+                newConv,
+                optimisticMsgs,
+                mediaItems = mediaList,
+                promptText = if (cloudFailed.isEmpty()) finalPrompt else finalPrompt + "\n\n" + cloudFilesMissingNote(cloudFailed),
+                queued = false,
                 clientMessageId = clientMessageId
             )
         }
@@ -2201,6 +2492,7 @@ class AgyChatBackend(
         refreshQueuedMessages(conv.id)
         backendScope.launch(Dispatchers.IO) {
             val (modelEnum, thinkingBudget, policy) = promptSettings()
+            val compactionMode = authPrefs.agyCompactionMode.firstOrNull() ?: AuthPreferences.COMPACTION_DEFAULT
             val res = agyHubClient.sendUserPrompt(
                 cascadeId = conv.id,
                 text = if (entry.commandItems.isEmpty()) entry.text else entry.plainText,
@@ -2211,7 +2503,8 @@ class AgyChatBackend(
                 deliveryStrategy = exa.language_server_pb.MessageDeliveryStrategy.MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION,
                 clientMessageId = clientMessageId,
                 rawMedia = entry.media,
-                cloud = conv.isCloud
+                cloud = conv.isCloud,
+                compactionMode = compactionMode
             )
             if (res.isSuccess) {
                 agyHubClient.deleteAgentMessage(conv.id, id).onFailure { Log.w("ChatViewModel", "deleteAgentMessage: ${it.message}") }
@@ -2255,27 +2548,50 @@ class AgyChatBackend(
 
     fun retryMessage(messageId: String) {
         if (_isStreaming.value) return
+        val state = systemConnectionState.value
+        if (!state.canSend) {
+            android.widget.Toast.makeText(application, L.agent.agyChatBackend.cannotSendMessageRightNow, android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
         val conv = _currentConversation.value ?: return
         val current = _messages.value
         val index = current.indexOfFirst { it.id == messageId }
         if (index < 0) return
 
-        val targetMsg = current[index]
-        if (targetMsg.role == MessageRole.USER) {
-            // Truncate following assistant responses and re-stream
-            val truncated = current.take(index + 1)
-            _messages.value = truncated
-            backendScope.launch {
-                executeStream(conv, truncated)
-            }
+        val targetUserIdx = if (current[index].role == MessageRole.USER) {
+            index
         } else {
-            // Assistant response retry: truncate this response and re-execute
-            val truncated = current.take(index)
-            _messages.value = truncated
-            backendScope.launch {
-                executeStream(conv, truncated)
-            }
+            current.take(index).indexOfLast { it.role == MessageRole.USER }
         }
+        if (targetUserIdx < 0) return
+
+        val targetUserMsg = current[targetUserIdx]
+        val promptToResend = targetUserMsg.sentContent?.takeIf { it.isNotBlank() }
+            ?: targetUserMsg.rawContent?.takeIf { it.isNotBlank() }
+            ?: targetUserMsg.content
+        if (promptToResend.isBlank() && targetUserMsg.attachments.isEmpty()) return
+
+        _pendingBranchEdit.value = null
+        val isFirstUserMsg = !hasOlderHistory(conv.id) &&
+            current.take(targetUserIdx).none { it.role == MessageRole.USER }
+
+        val hubUrlForCopies = AuthPreferences.currentHubUrl
+        val keep = if (targetUserMsg.attachments.isEmpty()) null
+            else backendScope.async(Dispatchers.IO) { keepRestoredAttachments(targetUserMsg.attachments, hubUrlForCopies) }
+
+        val pending = PendingBranchEdit(
+            sourceConversation = conv,
+            targetMessage = targetUserMsg,
+            targetStepIndex = targetUserMsg.stepIndex ?: 0,
+            isFirstUserMsg = isFirstUserMsg,
+            previewText = targetUserMsg.content.lines().firstOrNull { it.isNotBlank() }?.take(60) ?: ""
+        )
+        sendAsNewBranch(
+            pendingEdit = pending,
+            finalPrompt = promptToResend,
+            currentAtts = targetUserMsg.attachments,
+            keptEdit = keep
+        )
     }
 
     fun prepareEditMessage(messageId: String): String? {
@@ -2594,6 +2910,7 @@ class AgyChatBackend(
                 }
 
                 val currentAutoExecPolicy = authPrefs.commandAutoExecutionPolicy.firstOrNull() ?: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"
+                val compactionMode = authPrefs.agyCompactionMode.firstOrNull() ?: AuthPreferences.COMPACTION_DEFAULT
 
                 // project checkpoint (when on): the files right before Antigravity gets the message (local projects
                 // only: a cloud chat's files are not on the bridge's machine). A queued one never holds anything up.
@@ -2615,7 +2932,8 @@ class AgyChatBackend(
                     hubUrl = hubUrl,
                     deliveryStrategy = deliveryStrategy,
                     clientMessageId = clientMessageId,
-                    cloud = conv.isCloud
+                    cloud = conv.isCloud,
+                    compactionMode = compactionMode
                 )
 
                 if (sendRes.isFailure) {
@@ -2645,7 +2963,8 @@ class AgyChatBackend(
                                 hubUrl = hubUrl,
                                 deliveryStrategy = deliveryStrategy,
                                 clientMessageId = clientMessageId,
-                                cloud = conv.isCloud
+                                cloud = conv.isCloud,
+                                compactionMode = compactionMode
                             )
                         }
                     }
@@ -3272,6 +3591,8 @@ class AgyChatBackend(
 
     /** Stops streaming the current AGY chat because another agent's chat is being opened. */
     fun detach() {
+        _pendingBranchEdit.value = null
+        keptEditAttachments = null
         persistentStreamJob?.cancel()
         persistentStreamJob = null
         activeStreamConversationId = null
