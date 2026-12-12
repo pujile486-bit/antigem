@@ -1665,6 +1665,7 @@ class AgyChatBackend(
                                         val isWaiting = trajectoryEngine.isWaitingInteraction
                                         _isStreaming.value = isRunning && !isWaiting
                                         _streamRun.value = StreamRunState(conversationId, isRunning, trajectoryEngine.fullyIdle)
+                                        val hadOptimisticSend = _optimisticSend.value?.conversationId == conversationId
                                         _optimisticSend.value?.let { o ->
                                             // the sent message started (loop running) or already finished (its step is there)
                                             if (o.conversationId == conversationId && (isRunning || trajectoryEngine.hasSeenClientTag(o.tag))) {
@@ -1676,7 +1677,7 @@ class AgyChatBackend(
                                         val pendingSend = pendingBranchSend
                                         val skipStalePrefixFrame = pendingSend != null &&
                                             pendingSend.first == conversationId &&
-                                            _optimisticSend.value?.conversationId == conversationId &&
+                                            (hadOptimisticSend || isRunning || isPromptInFlight) &&
                                             msgs.count { it.role == MessageRole.USER } < pendingSend.second
                                         if (!skipStalePrefixFrame) {
                                             if (pendingSend?.first == conversationId) pendingBranchSend = null
@@ -3092,6 +3093,7 @@ class AgyChatBackend(
                     )
                     withContext(Dispatchers.Main) {
                         clearOptimisticSend()
+                        if (pendingBranchSend?.first == conv.id) pendingBranchSend = null
                         _isServerOnline.value = false
                         isPromptInFlight = false
                         _isStreaming.value = false
@@ -3119,6 +3121,7 @@ class AgyChatBackend(
                 )
                 withContext(Dispatchers.Main) {
                     clearOptimisticSend()
+                    if (pendingBranchSend?.first == conv.id) pendingBranchSend = null
                     _isServerOnline.value = false
                     isPromptInFlight = false
                     _isStreaming.value = false

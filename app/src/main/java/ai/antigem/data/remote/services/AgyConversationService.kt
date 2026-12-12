@@ -193,13 +193,36 @@ class AgyConversationService {
     private fun isUserInputStep(step: Step): Boolean =
         step.type == CortexStepType.CORTEX_STEP_TYPE_USER_INPUT || step.user_input != null
 
-    private suspend fun fetchStepsWithRetry(cascadeId: String, hubUrl: String): List<Step> {
-        for (attempt in 0 until 3) {
+    private suspend fun fetchStepsWithRetry(
+        cascadeId: String,
+        hubUrl: String,
+        attempts: Int = 5,
+        delayMs: Long = 150L
+    ): List<Step> {
+        for (attempt in 0 until attempts) {
             val steps = getCascadeTrajectorySteps(cascadeId, hubUrl).getOrNull()
             if (!steps.isNullOrEmpty()) return steps
-            if (attempt < 2) kotlinx.coroutines.delay(120L)
+            if (attempt < attempts - 1) kotlinx.coroutines.delay(delayMs)
         }
         return emptyList()
+    }
+
+    private suspend fun fetchTrimmedSteps(
+        cascadeId: String,
+        maxUserTurns: Int,
+        hubUrl: String
+    ): List<Step> {
+        var latest = emptyList<Step>()
+        for (attempt in 0 until 5) {
+            val steps = getCascadeTrajectorySteps(cascadeId, hubUrl).getOrNull()
+            if (!steps.isNullOrEmpty()) {
+                latest = steps
+                val userCount = steps.count { isUserInputStep(it) }
+                if (userCount <= maxUserTurns) return steps
+            }
+            if (attempt < 4) kotlinx.coroutines.delay(120L)
+        }
+        return latest
     }
 
     /**
@@ -225,10 +248,12 @@ class AgyConversationService {
      * Forks [sourceCascadeId] into a brand-new cascade containing EXACTLY [targetTurnIndex] user turns
      * (turns `0 until targetTurnIndex`), leaving [sourceCascadeId] completely untouched.
      *
-     * Verifies the actual USER_INPUT steps in the newly forked cascade rather than trusting step counts:
-     * - If the daemon kept too few user turns, falls back to a full fork and trims the copy.
-     * - If the daemon kept extra turns (e.g. inclusive fork_at_step_index), reverts ONLY the new cascade
-     *   right before the exact step of turn [targetTurnIndex].
+     * Two-tier strategy with step verification:
+     * 1. Fast path: try forking at `targetUserStepIndex - 1` (the completed assistant step right before
+     *    turn [targetTurnIndex], since the daemon rejects forking directly on a USER_INPUT step).
+     *    Accept only if all turns `0 until targetTurnIndex` and all steps before [targetUserStepIndex] survived.
+     * 2. Fallback: if the fast path fails or cuts too early, run a full fork (`forkAtStepIndex = null`,
+     *    identical to official sidebar Fork) and trim ONLY the new copy via [revertUserMessage].
      */
     suspend fun forkConversationBeforeStep(
         sourceCascadeId: String,
@@ -237,53 +262,88 @@ class AgyConversationService {
         modelEnum: String = "",
         hubUrl: String = AuthPreferences.currentHubUrl
     ): Result<ForkBeforeStepResult> = withContext(Dispatchers.IO) {
-        val forkRes = forkConversation(
-            sourceCascadeId = sourceCascadeId,
-            forkAtStepIndex = targetUserStepIndex,
-            hubUrl = hubUrl
-        )
-        if (forkRes.isFailure) {
-            return@withContext Result.failure(forkRes.exceptionOrNull() ?: Exception("Fork failed"))
-        }
-        var newId = forkRes.getOrThrow()
-        if (newId.isBlank()) {
-            return@withContext Result.failure(Exception("Fork returned empty conversation ID"))
+        var candidateId: String? = null
+        var steps: List<Step> = emptyList()
+        var userIndices: List<Int> = emptyList()
+        var directError: Throwable? = null
+
+        // Tier 1: try direct fork on the completed step right before targetUserStepIndex.
+        if (targetUserStepIndex > 0) {
+            val preStep = (targetUserStepIndex - 1).coerceAtLeast(0)
+            val directRes = forkConversation(
+                sourceCascadeId = sourceCascadeId,
+                forkAtStepIndex = preStep,
+                hubUrl = hubUrl
+            )
+            if (directRes.isSuccess) {
+                val id = directRes.getOrThrow()
+                if (id.isNotBlank()) {
+                    val fetched = fetchStepsWithRetry(id, hubUrl)
+                    val fetchedUsers = fetched.indices.filter { isUserInputStep(fetched[it]) }
+                    val keptCompletePrefix = fetchedUsers.size > targetTurnIndex ||
+                        (fetchedUsers.size == targetTurnIndex && fetched.size >= targetUserStepIndex)
+                    if (keptCompletePrefix) {
+                        candidateId = id
+                        steps = fetched
+                        userIndices = fetchedUsers
+                    } else {
+                        Log.w(
+                            TAG,
+                            "Direct fork at step $preStep kept ${fetchedUsers.size} turns / ${fetched.size} steps " +
+                                "(need $targetTurnIndex turns, >= $targetUserStepIndex steps); falling back to full fork"
+                        )
+                        deleteCascadeTrajectory(id, hubUrl)
+                    }
+                }
+            } else {
+                directError = directRes.exceptionOrNull()
+                Log.w(TAG, "Direct fork at step $preStep failed (${directError?.message}); falling back to full fork")
+            }
         }
 
-        var steps = fetchStepsWithRetry(newId, hubUrl)
-        var userIndices = steps.indices.filter { isUserInputStep(steps[it]) }
-
-        // If fork_at_step_index cut too early and dropped an earlier turn, fall back to a full fork and trim.
-        if (userIndices.size < targetTurnIndex) {
-            deleteCascadeTrajectory(newId, hubUrl)
+        // Tier 2: fall back to a full fork (forkAtStepIndex = null, identical to official sidebar Fork).
+        val finalId: String = if (candidateId != null) {
+            candidateId
+        } else {
             val fullRes = forkConversation(
                 sourceCascadeId = sourceCascadeId,
                 forkAtStepIndex = null,
                 hubUrl = hubUrl
             )
             if (fullRes.isFailure) {
-                return@withContext Result.failure(fullRes.exceptionOrNull() ?: Exception("Fork failed"))
+                return@withContext Result.failure(
+                    fullRes.exceptionOrNull() ?: directError ?: Exception("Fork failed")
+                )
             }
-            newId = fullRes.getOrThrow()
-            if (newId.isBlank()) {
+            val id = fullRes.getOrThrow()
+            if (id.isBlank()) {
                 return@withContext Result.failure(Exception("Fork returned empty conversation ID"))
             }
-            steps = fetchStepsWithRetry(newId, hubUrl)
+            steps = fetchStepsWithRetry(id, hubUrl)
             userIndices = steps.indices.filter { isUserInputStep(steps[it]) }
+            if (userIndices.size < targetTurnIndex) {
+                deleteCascadeTrajectory(id, hubUrl)
+                return@withContext Result.failure(
+                    Exception("Forked branch has ${userIndices.size} turns (expected >= $targetTurnIndex)")
+                )
+            }
+            id
         }
 
-        // Trim any extra turns starting at targetTurnIndex on the NEW cascade ONLY.
+        // Tier 3: trim any extra turns starting at targetTurnIndex on the NEW cascade ONLY.
         if (userIndices.size > targetTurnIndex) {
             val cutStep = userIndices[targetTurnIndex]
-            val revRes = revertUserMessage(newId, modelEnum, cutStep, hubUrl)
+            val revRes = revertUserMessage(finalId, modelEnum, cutStep, hubUrl)
             if (revRes.isFailure) {
-                deleteCascadeTrajectory(newId, hubUrl)
-                return@withContext Result.failure(revRes.exceptionOrNull() ?: Exception("Could not trim forked branch"))
+                deleteCascadeTrajectory(finalId, hubUrl)
+                return@withContext Result.failure(
+                    Exception("Trim forked branch failed at step $cutStep: ${revRes.exceptionOrNull()?.message ?: "unknown"}")
+                )
             }
-            steps = fetchStepsWithRetry(newId, hubUrl)
+            steps = fetchTrimmedSteps(finalId, targetTurnIndex, hubUrl)
         }
 
-        Result.success(ForkBeforeStepResult(newCascadeId = newId, stepCountAfterFork = steps.size))
+        Result.success(ForkBeforeStepResult(newCascadeId = finalId, stepCountAfterFork = steps.size))
     }
 
     /**

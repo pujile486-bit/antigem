@@ -187,14 +187,16 @@ class AgyChatService {
                 context_window = "1M"
             )
             AuthPreferences.COMPACTION_MANUAL -> CheckpointConfig(
-                token_threshold = 0,
-                max_token_limit = 0,
-                enabled = false
+                token_threshold = 1_000_000,
+                max_token_limit = 1_000_000,
+                enabled = false,
+                disable_intent_only_checkpoint = true
             )
             else -> null
         }
         val truncationThresholdOverride = when (compactionMode) {
-            AuthPreferences.COMPACTION_1M -> 1_000_000
+            AuthPreferences.COMPACTION_1M,
+            AuthPreferences.COMPACTION_MANUAL -> 1_000_000
             else -> 0
         }
 
